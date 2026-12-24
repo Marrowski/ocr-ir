@@ -1,0 +1,42 @@
+name: ocr-ir
+
+services:
+  app:
+    build: .
+    image: ocr-ir
+    ports:
+      - "127.0.0.1:${APP_PORT:-8765}:8765"
+    env_file: .env
+    environment:
+      LLM_BASE_URL: ${DOCKER_LLM_BASE_URL:-http://host.docker.internal:8080/v1}
+      DATABASE_URL: postgresql://ocr_ir@db:5432/ocr_ir
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      HOST: 0.0.0.0
+      WORK_DIR: /data/work
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - files:/data
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: ocr_ir
+      POSTGRES_DB: ocr_ir
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - database:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "ocr_ir", "-d", "ocr_ir"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+    restart: unless-stopped
+
+volumes:
+  files:
+  database:

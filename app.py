@@ -35,7 +35,7 @@ from storage import Upload
 ROOT = Path(__file__).parent
 load_dotenv(ROOT / ".env")
 
-HOST, PORT = "127.0.0.1", 8765
+HOST, PORT = os.environ.get("HOST", "").strip() or "127.0.0.1", 8765
 MAX_UPLOAD = 100 * 1024 * 1024
 CLEANING = 10 * 60
 

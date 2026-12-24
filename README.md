@@ -62,7 +62,35 @@ from the same place after Approve. Its state is kept in PostgreSQL, one thread p
 Python, FastAPI, LangGraph, Pydantic, OpenCV, pypdfium2, PostgreSQL, and plain HTML and JavaScript
 without a framework. The model is connected through an OpenAI-compatible API.
 
-## Installation
+## Run with Docker
+
+Docker runs the application and PostgreSQL. The model stays on its own server.
+
+1. Copy `.env.example` to `.env` and fill in `LLM_API_KEY`, `LLM_MODEL` and `POSTGRES_PASSWORD`.
+2. Start everything:
+
+```bash
+docker compose up -d --build
+```
+
+3. Open http://localhost:8765.
+
+| Task | Command |
+|---|---|
+| Stop, the data stays | `docker compose down` |
+| Apply changes in the code or `.env` | `docker compose up -d --build` |
+| Logs | `docker compose logs -f app` |
+| Back up the database | `docker compose exec db pg_dump -U ocr_ir -Fc -f /tmp/ocr_ir.dump ocr_ir`, then `docker compose cp db:/tmp/ocr_ir.dump .` |
+
+- By default the container looks for the model on port 8080 of the host, for example behind an SSH
+  tunnel. For another address set `DOCKER_LLM_BASE_URL` in `.env`. `LLM_BASE_URL` and `DATABASE_URL`
+  are used only without Docker.
+- On Linux an SSH tunnel must also listen on the Docker network, not only on `127.0.0.1`.
+- The data lives in the volumes `ocr-ir_database` and `ocr-ir_files`. `docker compose down -v`
+  deletes them.
+- `POSTGRES_PASSWORD` is applied only when the database is created for the first time.
+
+## Installation without Docker
 
 Requirements:
 
@@ -123,6 +151,10 @@ Open http://localhost:8765.
 | `DATABASE_URL` | for steps 2–5 | PostgreSQL connection string. Without it only text and tables are extracted |
 | `ADMIN_PASSWORD` | no | Password for changing fields. Without it the fields page is open |
 | `WORK_DIR` | no | Folder for uploaded files. Defaults to `work/` |
+| `HOST` | no | Address the server listens on. Defaults to `127.0.0.1` |
+| `POSTGRES_PASSWORD` | with Docker | Password of the database in Docker |
+| `DOCKER_LLM_BASE_URL` | no | API address as seen from the container. Defaults to `http://host.docker.internal:8080/v1` |
+| `APP_PORT` | no | Port of the application with Docker. Defaults to `8765` |
 
 `.env` holds secrets and is not part of the repository.
 
@@ -189,6 +221,7 @@ equal name is enough.
 | `db.py` | PostgreSQL access |
 | `schema.sql` | Database tables, applied at every start |
 | `static/` | Application pages |
+| `Dockerfile`, `compose.yaml` | Application image and its start together with PostgreSQL |
 
 The database has no columns for particular fields. Every value is a row in `facts`, together with
 its field and the document it came from. The state of the graph is kept in a separate schema, `workflow`. The `mentions` table links a document to its clinics and
@@ -224,7 +257,7 @@ patients, and a patient to a clinic.
   an hour after the document is stored, or after 7 days without changes. The text and the extracted
   data of stored documents stay in the database.
 - Without `DATABASE_URL` the state is kept only in memory and is lost on restart.
-- The application listens only on `127.0.0.1` and has no user accounts, so do not expose it to a
+- The application is reachable only from the same computer, also with Docker, and has no user accounts, so do not expose it to a
   network without a secured proxy.
 - A value that does not appear in the document's text is rejected, but the model can still misread
   handwriting. Check important data against the original.
