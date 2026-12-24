@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Пацієнти</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/patients.css">
+<style>
+:root {
+  color-scheme: light dark;
+  --desk: light-dark(#e6eaed, #14181b);
+  --sheet: light-dark(#ffffff, #1e2428);
+  --ink: light-dark(#182026, #e4e9ec);
+  --muted: light-dark(#55626c, #98a5ae);
+  --line: light-dark(#c9d1d7, #343d43);
+  --accent: light-dark(#0b5f73, #6cc5d9);
+  --bad: light-dark(#a8261c, #ff9a8f);
+  --warn: light-dark(#7a5200, #e8bd63);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100vh; background: var(--desk); color: var(--ink); font: 15px/1.5 "Segoe UI", system-ui, sans-serif; }
+a { color: var(--accent); }
+button { font: inherit; padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--sheet); color: var(--ink); cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; padding: 10px 20px; background: var(--sheet); border-bottom: 1px solid var(--line); }
+h1 { flex: 1; margin: 0; font-size: 18px; }
+h2 { margin: 24px 0 8px; font-size: 16px; }
+main { max-width: 1100px; margin: 0 auto; padding: 8px 20px 40px; }
+#problem { color: var(--bad); }
+#search { font: inherit; width: 100%; padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--sheet); color: var(--ink); }
+.muted { color: var(--muted); }
+.wide { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; background: var(--sheet); font-variant-numeric: tabular-nums; }
+th, td { padding: 7px 10px; border: 1px solid var(--line); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+th { font-weight: 600; }
+.document { margin-bottom: 14px; }
+.document > div:first-child { margin-bottom: 4px; }
+.chosen { display: flex; flex-wrap: wrap; gap: 2px 20px; margin-top: 8px; font-size: 14px; }
+pre { max-height: 60vh; margin: 8px 0 0; padding: 12px; overflow: auto; background: var(--sheet); border: 1px solid var(--line); border-radius: 6px; font-size: 13px; }
+</style>
+</head>
+<body>
+<header><h1 id="title">Пацієнти</h1><a id="back" href="#" hidden>Усі пацієнти</a><a href="/">Завантажити документ</a><a href="/admin">Поля</a></header>
+<main>
+  <p id="problem" role="alert" hidden></p>
+  <div id="list">
+    <section id="waiting" hidden><h2>Потрібно вибрати пацієнта</h2><div></div></section>
+    <h2>Пацієнти</h2>
+    <input id="search" type="search" placeholder="Будь-які дані пацієнта, також попередні, або клініка" aria-label="Пошук пацієнтів">
+    <div id="patients" class="wide" style="margin-top: 10px"></div>
+  </div>
+  <div id="one" hidden></div>
+</main>
+<script src="/static/patients.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const problem = text => { $("problem").textContent = text || ""; $("problem").hidden = !text; };
+const table = (head, rows) => make("table", "", make("thead", "", make("tr", "", ...head.map(text => make("th", "", text)))),
+  make("tbody", "", ...rows.map(cells => make("tr", "", ...cells.map(cell => make("td", "", cell ?? ""))))));
+
+async function attempt(work) {
+  problem();
+  try { await work(); } catch (error) { problem(error.message); }
+}
+
+let asked = 0;
+async function showPatients() {
+  const mine = ++asked;
+  const query = $("search").value;
+  const found = await api("/api/patients?q=" + encodeURIComponent(query));
+  if (mine !== asked) return;
+  $("patients").replaceChildren(found.length
+    ? table(["Пацієнт", "Дані", "Клініка", "Документів"], found.map(p => [patientLink(p), p.about, p.clinics.map(clinic => clinic.name).join(", "), String(p.documents)]))
+    : make("p", "muted", query.trim() ? "Нікого не знайдено." : "Пацієнтів ще немає. Вони з'являться, коли ви пройдете з першим документом останній крок, матчинг."));
+}
+
+async function showWaiting() {
+  const records = await api("/api/records/waiting");
+  $("waiting").hidden = !records.length;
+  $("waiting").lastElementChild.replaceChildren(...records.map(record => documentBox(record, () => attempt(showList))));
+}
+
+const showList = () => Promise.all([showWaiting(), showPatients()]);
+
+function documentBox(record, changed) {
+  const open = make("button", "", "Показати текст");
+  const place = make("div");
+  open.onclick = () => attempt(async () => {
+    if (place.firstChild) {
+      place.replaceChildren();
+      open.textContent = "Показати текст";
+      return;
+    }
+    const { content } = await api(`/api/records/${record.id}`);
+    place.replaceChildren(make("pre", "", content.flatMap(sheet => sheet.blocks).map(block => block.type === "text" ? block.text
+      : [block.title, ...(block.columns ? [block.columns, ...block.rows].map(cells => cells.join(" | ")) : ["[таблицю не прочитано]"])].filter(Boolean).join("\n")).join("\n\n")));
+    open.textContent = "Сховати текст";
+  });
+  return make("div", "document",
+    make("div", "", make("b", "", record.title || "Без назви"), make("span", "muted", ` ${[record.date, record.file_name].filter(Boolean).join(", ")} `), open),
+    patientCard(record, changed),
+    record.fields?.length ? make("div", "chosen", ...record.fields.map(field => make("div", "", make("span", "muted", `${field.name}: `), field.value))) : null,
+    place);
+}
+
+async function showOne(id) {
+  const patient = await api(`/api/patients/${id}`);
+  if (location.hash.slice(1) !== id) return;
+  $("title").textContent = patient.name;
+  const titles = Object.fromEntries(patient.documents.map(d => [d.document, d.title || "Без назви"]));
+  const source = entry => `${titles[entry.document]}${entry.date ? ", " + entry.date : ""}`;
+  $("one").replaceChildren(
+    make("p", "", "Клініка: ", make("b", "", patient.clinics.map(clinic => clinic.name).join(", ") || "не вказано")),
+    make("h2", "", "Дані"),
+    make("div", "wide", table(["Поле", "Зараз", "Звідки", "Раніше"], patient.fields.map(field => [
+      field.name, field.value, source(field),
+      make("div", "", ...field.earlier.map(entry => make("div", "", entry.value, make("span", "muted", ` (${source(entry)})`)))),
+    ]))),
+    make("h2", "", `Документи (${patient.documents.length})`),
+    ...patient.documents.map(record => documentBox(
+      { ...record, patient, facts: [], candidates: [] },
+      moved => { location.hash === `#${moved.patient.id}` ? route() : location.hash = moved.patient.id; })),
+  );
+}
+
+function route() {
+  const id = location.hash.slice(1);
+  $("list").hidden = !!id;
+  $("one").hidden = $("back").hidden = !id;
+  $("one").replaceChildren();
+  $("title").textContent = "Пацієнти";
+  attempt(() => id ? showOne(id) : showList());
+}
+$("search").oninput = () => attempt(showPatients);
+addEventListener("hashchange", route);
+route();
+</script>
+</body>
+</html>

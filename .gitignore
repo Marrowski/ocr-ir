@@ -1,0 +1,27 @@
+# Секрети
+.env
+.env.*
+!.env.example
+*.pem
+*.crt
+*.key
+
+# Дані пацієнтів
+backup/
+*.dump
+*.pdf
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Редактори та система
+.idea/
+.vscode/
+.claude/
+.DS_Store
+Thumbs.db
+*.log

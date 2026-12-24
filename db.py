@@ -1,0 +1,433 @@
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+import matching
+from matching import Evidence, Field, Values
+
+ROOT = Path(__file__).parent
+DATE = (
+    "(SELECT max(n.key) FROM facts n JOIN fields g ON g.id = n.field_id WHERE n.document_id = d.id "
+    "AND g.owner = 'document' AND g.role = 'newest' AND g.type = 'date' AND n.key BETWEEN '1900-01-01' AND to_char(now(), 'YYYY-MM-DD'))"
+)
+NEWEST = "date DESC NULLS LAST, d.created_at DESC, d.id DESC"
+Fact = tuple[int, str, int | None]
+Choice = int | Literal["new", "none"]
+WHO = {"clinic": "клініка", "patient": "пацієнт"}
+
+
+class NotFound(Exception):
+    pass
+
+
+class Refused(Exception):
+    pass
+
+
+def url() -> str:
+    return os.environ.get("DATABASE_URL", "").strip()
+
+
+def connect() -> psycopg.Connection:
+    return psycopg.connect(url(), row_factory=dict_row, connect_timeout=5)
+
+
+def prepare() -> None:
+    with connect() as db:
+        lock(db)
+        db.execute((ROOT / "schema.sql").read_text(encoding="utf-8"))
+
+
+def lock(db) -> None:
+    db.execute("SELECT pg_advisory_xact_lock(726572)")
+
+
+def load_fields(db, owner: str | None = None) -> list[Field]:
+    rows = db.execute(
+        "SELECT id, name, hint, owner, type, role, multiple FROM fields WHERE %s::text IS NULL OR owner = %s ORDER BY id", (owner, owner)
+    )
+    return [Field(**row) for row in rows]
+
+
+def wanted() -> list[Field]:
+    with connect() as db:
+        rows = db.execute("SELECT id, name, hint, owner, type, role, multiple FROM fields WHERE active ORDER BY id")
+        return [Field(**row) for row in rows]
+
+
+def fields() -> list[dict]:
+    with connect() as db:
+        return db.execute(
+            "SELECT id, name, hint, owner, type, role, multiple, active, "
+            "(SELECT count(DISTINCT document_id) FROM facts WHERE field_id = fields.id) AS documents FROM fields ORDER BY id"
+        ).fetchall()
+
+
+def save_field(number: int | None, **data) -> None:
+    columns = ("name", "hint", "owner", "type", "role", "multiple", "active")
+    values = [data[column] for column in columns]
+    try:
+        with connect() as db:
+            lock(db)
+            if number is None:
+                db.execute(f"INSERT INTO fields ({', '.join(columns)}) VALUES ({', '.join(['%s'] * len(columns))})", values)
+                return
+            changed = db.execute(f"UPDATE fields SET {', '.join(f'{column} = %s' for column in columns)} WHERE id = %s", (*values, number))
+            if not changed.rowcount:
+                raise NotFound
+            field = next(one for one in load_fields(db) if one.id == number)
+            rows = db.execute("SELECT id, value FROM facts WHERE field_id = %s", (number,)).fetchall()
+            with db.cursor() as cursor:
+                cursor.executemany("UPDATE facts SET key = %s WHERE id = %s", [(matching.key(field, row["value"]), row["id"]) for row in rows])
+    except psycopg.errors.UniqueViolation as error:
+        raise Refused(f"Поле «{data['name']}» тут уже є.") from error
+
+
+def delete_field(number: int) -> None:
+    with connect() as db:
+        lock(db)
+        if not db.execute("DELETE FROM fields WHERE id = %s", (number,)).rowcount:
+            raise NotFound
+
+
+def values_of(db, owner: str, ids: list[int]) -> dict[int, Values]:
+    rows = db.execute(
+        f"SELECT m.{owner}_id AS id, f.field_id, f.value FROM facts f JOIN mentions m ON m.id = f.mention_id "
+        f"WHERE m.owner = %s AND m.{owner}_id = ANY(%s)",
+        (owner, ids),
+    )
+    result: dict[int, Values] = {number: {} for number in ids}
+    for row in rows:
+        result[row["id"]].setdefault(row["field_id"], []).append(row["value"])
+    return result
+
+
+def similar(db, owner: str, fields: list[Field], values: Values, without: int) -> dict[int, Values]:
+    equal = {k for one in fields for k in matching.keys(one, values, names=False)}
+    equal |= {matching.swapped(k) for one in fields if one.type == "date" for k in matching.keys(one, values, names=False)}
+    starts = {word[:3] for word in matching.name_words(fields, values)}
+    rows = db.execute(
+        f"SELECT DISTINCT m.{owner}_id AS id FROM facts f JOIN mentions m ON m.id = f.mention_id JOIN fields g ON g.id = f.field_id "
+        f"WHERE m.owner = %s AND m.{owner}_id IS NOT NULL AND m.document_id <> %s AND g.role = 'identify' AND (f.key = ANY(%s) "
+        "OR (g.type = 'varchar' AND EXISTS (SELECT FROM unnest(string_to_array(f.key, ' ')) word WHERE left(word, 3) = ANY(%s))))",
+        (owner, without, list(equal - {""}), list(starts)),
+    )
+    return values_of(db, owner, [row["id"] for row in rows])
+
+
+def record(db, owner: str, number: int) -> list[dict]:
+    rows = db.execute(
+        f"SELECT g.id AS field, g.name, g.role, g.type, g.multiple, f.value, f.key, d.id AS document, {DATE} AS date "
+        f"FROM facts f JOIN mentions m ON m.id = f.mention_id JOIN documents d ON d.id = f.document_id JOIN fields g ON g.id = f.field_id "
+        f"WHERE m.owner = %s AND m.{owner}_id = %s ORDER BY g.id, {NEWEST}, f.id",
+        (owner, number),
+    )
+    known = {field.id: field for field in load_fields(db, owner)}
+    entries: dict[tuple, dict] = {}
+    for row in rows:
+        comparable = row["key"] or row["value"]
+        entry = {"value": row["value"], "document": row["document"], "date": row["date"]}
+        place = (row["field"], comparable if row["multiple"] else "")
+        about = {name: row[name] for name in ("field", "name", "role", "type", "multiple")}
+        about["is_name"] = matching.is_name(known[row["field"]], row["value"])
+        found = entries.setdefault(place, {**about, **entry, "own": place[1], "earlier": [], "keys": {comparable}})
+        if comparable not in found["keys"]:
+            found["earlier"].append(entry)
+            found["keys"].add(comparable)
+    return [{k: v for k, v in entry.items() if k != "keys"} for entry in entries.values()]
+
+
+def named(entries: list[dict]) -> str:
+    texts = [entry for entry in entries if entry["role"] == "identify" and entry["type"] == "varchar"]
+    return " ".join(entry["value"] for entry in texts if entry["is_name"]) or (texts[0]["value"] if texts else "")
+
+
+def brief(db, number: int) -> dict:
+    entries = record(db, "patient", number)
+    name = named(entries)
+    about = [f"{e['name']}: {e['value']}" for e in entries if e["role"] == "identify" and not e["is_name"] and not e["multiple"] and e["type"] not in ("phone", "email")]
+    return {"id": number, "name": name or f"Без імені (№ {number})", "about": ", ".join(about), "clinics": clinics_of(db, number)}
+
+
+def clinics_of(db, patient: int) -> list[dict]:
+    rows = db.execute(
+        f"SELECT m.clinic_id AS id, {DATE} AS date FROM mentions m JOIN documents d ON d.id = m.document_id "
+        f"WHERE m.owner = 'patient' AND m.patient_id = %s AND m.clinic_id IS NOT NULL ORDER BY {NEWEST}",
+        (patient,),
+    ).fetchall()
+    return [clinic(db, number) for number in dict.fromkeys(row["id"] for row in rows)]
+
+
+def clinic(db, number: int | None) -> dict | None:
+    if number is None:
+        return None
+    name = named(record(db, "clinic", number))
+    return {"id": number, "name": name or f"Без назви (№ {number})"}
+
+
+def options(db, candidates: dict[int, Evidence], owner: str = "patient") -> list[dict]:
+    about = brief if owner == "patient" else clinic
+    return [{**about(db, number), "agree": found.agree, "differ": found.differ} for number, found in candidates.items()]
+
+
+def new_row(db, table: str) -> int:
+    return db.execute(f"INSERT INTO {table} DEFAULT VALUES RETURNING id").fetchone()["id"]
+
+
+def drop_unused(db) -> None:
+    for owner in ("patient", "clinic"):
+        db.execute(f"DELETE FROM {owner}s o WHERE NOT EXISTS (SELECT FROM mentions m WHERE m.{owner}_id = o.id)")
+
+
+def keep_only(file_hash: str, ranges: list[tuple[int, int]]) -> None:
+    with connect() as db:
+        lock(db)
+        rows = db.execute("SELECT id, first_sheet, last_sheet FROM documents WHERE file_hash = %s", (file_hash,)).fetchall()
+        for row in rows:
+            if (row["first_sheet"], row["last_sheet"]) not in ranges:
+                db.execute("DELETE FROM documents WHERE id = %s", (row["id"],))
+        drop_unused(db)
+
+
+def known_facts(known: dict[int, Field], facts: list[Fact]) -> list[tuple[Field, str, int | None]]:
+    return [
+        (known[number], (matching.iso_date(value) if known[number].type == "date" else "") or value, page)
+        for number, value, page in facts if number in known and value
+    ]
+
+
+def stored(db, file_hash: str, first: int, last: int) -> int:
+    row = db.execute("SELECT id FROM documents WHERE file_hash = %s AND first_sheet = %s AND last_sheet = %s", (file_hash, first, last)).fetchone()
+    return row["id"] if row else 0
+
+
+def about(owner: str, known: dict[int, Field], facts: list) -> tuple[list[Field], Values]:
+    values: Values = {}
+    for field, value, _ in facts:
+        if field.owner == owner:
+            values.setdefault(field.id, []).append(value)
+    return [field for field in known.values() if field.owner == owner], values
+
+
+def decide(db, owner: str, known: dict[int, Field], facts: list, document: int) -> tuple[str, int | None, dict[int, Evidence]]:
+    fields, values = about(owner, known, facts)
+    decision = matching.decide_patient if owner == "patient" else matching.decide_clinic
+    return decision(fields, values, similar(db, owner, fields, values, document))
+
+
+def before(db, owner: str, document: int, entries: list[list]) -> list[dict | None]:
+    old = db.execute(
+        "SELECT m.id, m.patient_id, m.clinic_id, m.status, array(SELECT f.field_id || ' ' || f.key FROM facts f JOIN fields g ON g.id = f.field_id "
+        "WHERE f.mention_id = m.id AND g.role = 'identify') AS keys FROM mentions m WHERE m.document_id = %s AND m.owner = %s ORDER BY m.id",
+        (document, owner),
+    ).fetchall()
+    if len(old) == len(entries) == 1:
+        return old
+    result = []
+    for facts in entries:
+        keys = {f"{field.id} {matching.key(field, value)}" for field, value, _ in facts if field.role == "identify"}
+        same = next((one for one in old if keys and set(one["keys"]) == keys), None)
+        if same:
+            old.remove(same)
+        result.append(same)
+    return result
+
+
+def propose(owner: str, file_hash: str, first: int, last: int, entries: list[list[Fact]]) -> list[dict]:
+    with connect() as db:
+        known = {field.id: field for field in load_fields(db)}
+        document = stored(db, file_hash, first, last)
+        entries = [known_facts(known, facts) for facts in entries]
+        result = []
+        for facts, old in zip(entries, before(db, owner, document, entries)):
+            status, number, candidates = decide(db, owner, known, facts, document)
+            if owner == "patient" and old and old["status"] == "confirmed" and old["patient_id"]:
+                status, number = "confirmed", old["patient_id"]
+                if number not in candidates:
+                    candidates[number] = matching.compare_patient(*about(owner, known, facts), values_of(db, owner, [number])[number])
+            result.append({"status": status, "choice": number or ("new" if status == "created" else None), "options": options(db, candidates, owner)})
+        return result
+
+
+@dataclass
+class Entry:
+    facts: list[Fact]
+    choice: Choice
+    seen: list[int]
+    clinic: int | None = None
+
+
+def save(
+    file_hash: str, file_name: str, first: int, last: int, title: str, content: list, facts: list[Fact], clinics: list[Entry], patients: list[Entry]
+) -> list[dict]:
+    with connect() as db:
+        lock(db)
+        known = {field.id: field for field in load_fields(db)}
+        document = stored(db, file_hash, first, last)
+        rows = []
+        for owner, entries in (("clinic", clinics), ("patient", patients)):
+            own = [[fact for fact in known_facts(known, entry.facts) if fact[0].owner == owner] for entry in entries]
+            taken = {entry.choice for entry in entries}
+            for entry, values, old in zip(entries, own, before(db, owner, document, own)):
+                status, number, _ = decide(db, owner, known, values, document)
+                if entry.choice == "new" and number and number not in entry.seen:
+                    raise Refused(f"Поки ви перевіряли, у базі з'явився такий самий запис ({WHO[owner]}). Натисніть «Знайти ще раз» у цьому кроці.")
+                if isinstance(entry.choice, int) and not db.execute(f"SELECT 1 FROM {owner}s WHERE id = %s", (entry.choice,)).fetchone():
+                    raise Refused(f"Вибраного запису вже немає в базі ({WHO[owner]}). Натисніть «Знайти ще раз» у цьому кроці.")
+                chosen = own_row(db, owner, document, old, taken) if entry.choice == "new" else None if entry.choice == "none" else entry.choice
+                taken.add(chosen)
+                if owner == "clinic":
+                    rows.append({"owner": owner, "clinic": chosen, "patient": None, "status": None, "facts": values})
+                    continue
+                if entry.choice == "none":
+                    status = status if status in ("review", "unidentified") else "review"
+                elif old and old["status"] == "confirmed" and entry.choice == old["patient_id"]:
+                    status = "confirmed"
+                elif entry.choice != (number or ("new" if status == "created" else None)):
+                    status = "confirmed"
+                clinic = None if entry.clinic is None else rows[entry.clinic]["clinic"]
+                rows.append({"owner": owner, "clinic": clinic, "patient": chosen, "status": status, "facts": values, "before": current(db, chosen)})
+        if document:
+            db.execute("DELETE FROM mentions WHERE document_id = %s", (document,))
+            db.execute("DELETE FROM facts WHERE document_id = %s", (document,))
+            db.execute("UPDATE documents SET file_name = %s, title = %s, content = %s WHERE id = %s", (file_name, title, Jsonb(content), document))
+        else:
+            document = db.execute(
+                "INSERT INTO documents (file_hash, file_name, first_sheet, last_sheet, title, content) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                (file_hash, file_name, first, last, title, Jsonb(content)),
+            ).fetchone()["id"]
+        add_facts(db, document, None, [fact for fact in known_facts(known, facts) if fact[0].owner == "document"])
+        for row in rows:
+            if row["owner"] == "clinic" and not row["clinic"] and not row["facts"]:
+                continue
+            row["id"] = db.execute(
+                "INSERT INTO mentions (document_id, owner, clinic_id, patient_id, status) VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                (document, row["owner"], row["clinic"], row["patient"], row["status"]),
+            ).fetchone()["id"]
+            add_facts(db, document, row["id"], row["facts"])
+        drop_unused(db)
+        return [{**result(db, row["id"]), "changes": changes(row["before"], current(db, row["patient"]))} for row in rows if row["owner"] == "patient"]
+
+
+def add_facts(db, document: int, mention: int | None, facts: list[tuple[Field, str, int | None]]) -> None:
+    with db.cursor() as cursor:
+        cursor.executemany(
+            "INSERT INTO facts (document_id, mention_id, field_id, value, page, key) VALUES (%s, %s, %s, %s, %s, %s)",
+            [(document, mention, field.id, value, page, matching.key(field, value)) for field, value, page in facts],
+        )
+
+
+def own_row(db, owner: str, document: int, old: dict | None, taken: set) -> int:
+    number = old and old[f"{owner}_id"]
+    if number and number not in taken and not db.execute(f"SELECT 1 FROM mentions WHERE {owner}_id = %s AND document_id <> %s", (number, document)).fetchone():
+        return number
+    return new_row(db, f"{owner}s")
+
+
+def current(db, patient: int | None) -> dict[tuple[int, str], dict]:
+    return {} if patient is None else {(entry["field"], entry["own"]): entry for entry in record(db, "patient", patient)}
+
+
+def changes(before: dict, after: dict) -> list[dict]:
+    if not before:
+        return []
+    result = []
+    for place, entry in after.items():
+        old = before.get(place)
+        if not old or matching.squash(old["value"]) != matching.squash(entry["value"]) and not entry["multiple"]:
+            result.append({"name": entry["name"], "old": old and old["value"], "new": entry["value"]})
+    return result
+
+
+def result(db, mention: int) -> dict:
+    row = db.execute(
+        f"SELECT m.id, d.id AS document, file_name, title, {DATE} AS date, status, patient_id, clinic_id "
+        "FROM mentions m JOIN documents d ON d.id = m.document_id WHERE m.id = %s AND m.owner = 'patient'", (mention,)
+    ).fetchone()
+    if not row:
+        raise NotFound
+    facts = db.execute(
+        "SELECT g.id, g.owner, g.name, f.value, f.page FROM facts f JOIN fields g ON g.id = f.field_id "
+        "WHERE f.mention_id = %s OR (f.document_id = %s AND f.mention_id IS NULL) ORDER BY g.id, f.id",
+        (mention, row["document"]),
+    ).fetchall()
+    candidates = []
+    if row["patient_id"] is None:
+        values: Values = {}
+        for fact in facts:
+            if fact["owner"] == "patient":
+                values.setdefault(fact["id"], []).append(fact["value"])
+        fields = load_fields(db, "patient")
+        candidates = options(db, matching.decide_patient(fields, values, similar(db, "patient", fields, values, row["document"]))[2])
+    shown = {owner: [{k: f[k] for k in ("name", "value", "page")} for f in facts if f["owner"] == owner] for owner in ("document", "patient")}
+    return {
+        **{k: row[k] for k in ("id", "document", "file_name", "title", "date", "status")},
+        "patient": brief(db, row["patient_id"]) if row["patient_id"] else None,
+        "clinic": clinic(db, row["clinic_id"]),
+        "fields": shown["document"],
+        "facts": shown["patient"],
+        "candidates": candidates,
+    }
+
+
+def choose(mention: int, patient: int | None) -> dict:
+    with connect() as db:
+        lock(db)
+        if not db.execute("SELECT 1 FROM mentions WHERE id = %s AND owner = 'patient'", (mention,)).fetchone():
+            raise NotFound
+        if patient is None:
+            patient = new_row(db, "patients")
+        elif not db.execute("SELECT 1 FROM patients WHERE id = %s", (patient,)).fetchone():
+            raise NotFound
+        before = current(db, patient)
+        db.execute("UPDATE mentions SET patient_id = %s, status = 'confirmed' WHERE id = %s", (patient, mention))
+        drop_unused(db)
+        return {**result(db, mention), "changes": changes(before, current(db, patient))}
+
+
+def waiting() -> list[dict]:
+    with connect() as db:
+        rows = db.execute(
+            "SELECT m.id FROM mentions m JOIN documents d ON d.id = m.document_id WHERE m.owner = 'patient' AND m.patient_id IS NULL "
+            "ORDER BY d.created_at DESC, d.id DESC, m.id LIMIT 200"
+        ).fetchall()
+        return [result(db, row["id"]) for row in rows]
+
+
+def patients(query: str) -> list[dict]:
+    words = [word for word in map(matching.squash, query.split()) if word]
+    with connect() as db:
+        rows = db.execute(
+            "SELECT p.id, count(DISTINCT d.id) AS documents, max(d.created_at) AS latest "
+            "FROM patients p JOIN mentions m ON m.patient_id = p.id JOIN documents d ON d.id = m.document_id "
+            "WHERE NOT EXISTS (SELECT FROM unnest(%s::text[]) word WHERE NOT EXISTS ("
+            "  SELECT FROM facts f JOIN mentions x ON x.id = f.mention_id WHERE (x.patient_id = p.id OR x.owner = 'clinic' "
+            "  AND x.clinic_id IN (SELECT clinic_id FROM mentions y WHERE y.patient_id = p.id)) AND strpos(regexp_replace(f.key, '[ @._+-]', '', 'g'), word) > 0)) "
+            "GROUP BY p.id ORDER BY latest DESC, p.id DESC LIMIT 200",
+            (words,),
+        ).fetchall()
+        return [{**brief(db, row["id"]), "documents": row["documents"]} for row in rows]
+
+
+def patient(number: int) -> dict:
+    with connect() as db:
+        documents = db.execute(
+            f"SELECT m.id, {DATE} AS date FROM mentions m JOIN documents d ON d.id = m.document_id WHERE m.patient_id = %s ORDER BY {NEWEST}, m.id", (number,)
+        ).fetchall()
+        if not documents:
+            raise NotFound
+        listed = [{k: v for k, v in result(db, row["id"]).items() if k not in ("patient", "facts", "candidates")} for row in documents]
+        return {**brief(db, number), "fields": record(db, "patient", number), "documents": listed}
+
+
+def content(mention: int) -> dict:
+    with connect() as db:
+        row = db.execute("SELECT title, file_name, content FROM documents WHERE id = (SELECT document_id FROM mentions WHERE id = %s)", (mention,)).fetchone()
+    if not row:
+        raise NotFound
+    return row

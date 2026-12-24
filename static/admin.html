@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Поля</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light dark;
+  --desk: light-dark(#e6eaed, #14181b);
+  --sheet: light-dark(#ffffff, #1e2428);
+  --ink: light-dark(#182026, #e4e9ec);
+  --muted: light-dark(#55626c, #98a5ae);
+  --line: light-dark(#c9d1d7, #343d43);
+  --accent: light-dark(#0b5f73, #6cc5d9);
+  --on-accent: light-dark(#ffffff, #0c1a1e);
+  --bad: light-dark(#a8261c, #ff9a8f);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100vh; background: var(--desk); color: var(--ink); font: 15px/1.5 "Segoe UI", system-ui, sans-serif; }
+a { color: var(--accent); }
+button { font: inherit; padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--sheet); color: var(--ink); cursor: pointer; white-space: nowrap; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; padding: 10px 20px; background: var(--sheet); border-bottom: 1px solid var(--line); }
+h1 { flex: 1; margin: 0; font-size: 18px; }
+h2 { margin: 28px 0 4px; font-size: 16px; }
+main { max-width: 1100px; margin: 0 auto; padding: 8px 20px 40px; }
+p { margin: 0 0 10px; color: var(--muted); max-width: 75ch; }
+#problem { color: var(--bad); }
+form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 20px; padding: 16px; background: var(--sheet); border: 1px solid var(--line); border-radius: 6px; }
+form label { display: grid; gap: 4px; align-content: start; font-weight: 600; font-size: 14px; }
+form label.check { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 8px; font-weight: 400; }
+form input:not([type=checkbox]), select { font: inherit; font-weight: 400; width: 100%; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--desk); color: var(--ink); }
+form .buttons { grid-column: 1 / -1; display: flex; gap: 10px; }
+.wide { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; background: var(--sheet); }
+th, td { padding: 7px 10px; border: 1px solid var(--line); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+th { font-weight: 600; }
+td.actions { white-space: nowrap; }
+td button { padding: 3px 10px; font-size: 13px; margin-right: 6px; }
+tr.off td:not(.actions) { color: var(--muted); }
+small { display: block; color: var(--muted); font-weight: 400; }
+@media (max-width: 700px) { form { grid-template-columns: minmax(0, 1fr); } }
+</style>
+</head>
+<body>
+<header><h1>Поля, які витягує система</h1><a href="/">Завантажити документ</a><a href="/patients">Пацієнти</a></header>
+<main>
+  <h2 id="form-title">Нове поле</h2>
+  <p>Система шукає в кожному документі всі ввімкнені поля з цієї сторінки. Інших полів вона не знає.</p>
+  <form id="form">
+    <label>Назва<input id="name" required maxlength="200" autocomplete="off"></label>
+    <label>Підказка моделі (не обов'язково)<input id="hint" maxlength="500" autocomplete="off" placeholder="Як це названо в документах"></label>
+    <label>Чиє це поле<select id="owner"></select></label>
+    <label>Тип<select id="type" aria-describedby="type-hint"></select><small id="type-hint"></small></label>
+    <label class="check" id="marked"><input type="checkbox" id="role"><span></span></label>
+    <label class="check" id="several"><input type="checkbox" id="multiple"><span>Може мати кілька значень одразу: нове додається до попередніх, а не замінює їх</span></label>
+    <div class="buttons"><button class="primary" id="save"></button><button type="button" id="cancel">Скасувати</button></div>
+  </form>
+  <p id="problem" role="alert" hidden style="margin-top: 10px"></p>
+  <div id="list"></div>
+</main>
+<script src="/static/patients.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const OWNERS = { document: "Документ", clinic: "Клініка", patient: "Пацієнт" };
+const WHEN = {
+  document: "Шукаються після Approve, останніми.",
+  clinic: "Шукаються після Approve, першими.",
+  patient: "Шукаються після Approve, після клініки.",
+};
+const TYPES = {
+  varchar: "будь-який текст", integer: "ціле число, без одиниць", decimal: "дробове число, без одиниць", date: "дата",
+  phone: "телефон: +38 (067) 111-22-33 і 0671112233 вважаються однаковими", email: "електронна адреса",
+};
+const markOf = (owner, type) => owner === "clinic" ? "Впізнавати клініку за цим полем" : owner === "patient" ? "Впізнавати пацієнта за цим полем"
+  : type === "date" ? "За цією датою видно, який документ новіший" : "";
+let editing = null;
+
+function fill(select, options, value) {
+  select.replaceChildren(...Object.entries(options).map(([key, text]) => new Option(text, key)));
+  select.value = value in options ? value : Object.keys(options)[0];
+}
+
+function adapt() {
+  const text = markOf($("owner").value, $("type").value);
+  $("marked").hidden = !text;
+  $("marked").lastElementChild.textContent = text;
+  $("type-hint").textContent = TYPES[$("type").value];
+  $("several").hidden = $("owner").value === "document" || $("type").value === "date";
+}
+
+function edit(field) {
+  editing = field;
+  $("form-title").textContent = field ? `Змінити поле «${field.name}»` : "Нове поле";
+  $("save").textContent = field ? "Зберегти" : "Створити поле";
+  $("cancel").hidden = !field;
+  $("name").value = field?.name || "";
+  $("hint").value = field?.hint || "";
+  $("type").value = field?.type || "varchar";
+  if (field) $("owner").value = field.owner;
+  $("multiple").checked = !!field?.multiple;
+  $("role").checked = !!field?.role;
+  adapt();
+  problem();
+  $("name").focus();
+}
+
+const problem = text => { $("problem").textContent = text || ""; $("problem").hidden = !text; };
+async function attempt(work) {
+  problem();
+  try { show(await work()); return true; } catch (error) { problem(error.message); return false; }
+}
+const data = ({ name, hint, owner, type, role, multiple, active }) => ({ name, hint, owner, type, role, multiple, active });
+
+function show(fields) {
+  $("list").replaceChildren(...Object.entries(OWNERS).flatMap(([owner, title]) => {
+    const rows = fields.filter(field => field.owner === owner).map(field => {
+      const change = make("button", "", "Змінити"), toggle = make("button", "", field.active ? "Вимкнути" : "Увімкнути"), remove = make("button", "", "Видалити");
+      change.onclick = () => { edit(field); scrollTo(0, 0); };
+      toggle.title = field.active ? "Більше не шукати в нових документах. Збережені значення залишаться." : "";
+      toggle.onclick = () => attempt(() => api(`/api/fields/${field.id}`, { ...data(field), active: !field.active }));
+      remove.onclick = async () => {
+        const loss = field.documents ? ` Буде видалено і його значення (документів: ${field.documents}). Це не можна скасувати; щоб зберегти їх, вимкніть поле.` : "";
+        if (!confirm(`Видалити поле «${field.name}»?${loss}`)) return;
+        if (await attempt(() => api(`/api/fields/${field.id}/delete`, {})) && editing?.id === field.id) edit(null);
+      };
+      return make("tr", field.active ? "" : "off",
+        make("td", "", field.name + (field.active ? "" : " (вимкнено)"), field.hint ? make("small", "", field.hint) : null),
+        make("td", "", field.type),
+        make("td", "", field.role ? markOf(owner, field.type) : "", field.multiple ? make("small", "", "Кілька значень") : null),
+        make("td", "", String(field.documents)),
+        make("td", "actions", change, toggle, remove));
+    });
+    return [
+      make("h2", "", title), make("p", "", WHEN[owner]),
+      rows.length ? make("div", "wide", make("table", "",
+        make("thead", "", make("tr", "", ...["Поле", "Тип", "Властивості", "Документів", ""].map(text => make("th", "", text)))),
+        make("tbody", "", ...rows))) : make("p", "", "Полів ще немає."),
+    ];
+  }));
+}
+
+$("owner").onchange = $("type").onchange = adapt;
+$("cancel").onclick = () => edit(null);
+$("form").onsubmit = async event => {
+  event.preventDefault();
+  const field = {
+    name: $("name").value, hint: $("hint").value, owner: $("owner").value, type: $("type").value,
+    role: $("marked").hidden || !$("role").checked ? "" : $("owner").value === "document" ? "newest" : "identify",
+    multiple: !$("several").hidden && $("multiple").checked, active: editing ? editing.active : true,
+  };
+  $("save").disabled = true;
+  if (await attempt(() => api("/api/fields" + (editing ? `/${editing.id}` : ""), field))) edit(null);
+  $("save").disabled = false;
+};
+fill($("owner"), OWNERS, "patient");
+fill($("type"), Object.fromEntries(Object.keys(TYPES).map(name => [name, name])), "varchar");
+edit(null);
+attempt(() => api("/api/fields"));
+</script>
+</body>
+</html>

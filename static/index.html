@@ -1,0 +1,1201 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OCR IR</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/patients.css">
+<style>
+:root {
+  color-scheme: light dark;
+  --desk: light-dark(#e6eaed, #14181b);
+  --sheet: light-dark(#ffffff, #1e2428);
+  --ink: light-dark(#182026, #e4e9ec);
+  --muted: light-dark(#55626c, #98a5ae);
+  --line: light-dark(#c9d1d7, #343d43);
+  --accent: light-dark(#0b5f73, #6cc5d9);
+  --on-accent: light-dark(#ffffff, #0c1a1e);
+  --bad: light-dark(#a8261c, #ff9a8f);
+  --good: light-dark(#1f7a4d, #6fcf9b);
+  --warn: light-dark(#7a5200, #e8bd63);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100vh; background: var(--desk); color: var(--ink); font: 15px/1.5 "Segoe UI", system-ui, sans-serif; }
+button { font: inherit; padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--sheet); color: var(--ink); cursor: pointer; white-space: nowrap; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+button.small { padding: 3px 10px; font-size: 13px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+a { color: var(--accent); }
+
+header { position: sticky; top: 0; z-index: 2; background: var(--sheet); border-bottom: 1px solid var(--line); }
+.top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 20px; }
+.doc { flex: 1 1 240px; min-width: 0; }
+.name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#status, #queue { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+#queue.busy { color: var(--warn); }
+#track { display: flex; margin: 0; padding: 0 20px 10px; list-style: none; gap: 6px; }
+#track li { flex: 1; min-width: 0; }
+#track button { width: 100%; padding: 4px 2px 0; border: 0; border-top: 3px solid var(--line); border-radius: 0; background: none; text-align: left; font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+#track [data-state=done] button { border-color: var(--good); color: var(--ink); background: color-mix(in srgb, var(--good) 14%, transparent); }
+#track [data-state=work] button { border-color: var(--accent); color: var(--ink); font-weight: 600; }
+#track [data-state=review] button { border-color: var(--warn); color: var(--ink); font-weight: 600; }
+#track small { display: block; font-weight: 400; color: var(--tone); }
+#track [data-state=error] button { border-color: var(--bad); color: var(--ink); }
+
+#start { max-width: 1000px; margin: 0 auto; padding: 24px 20px 40px; }
+#start h1 { margin: 0 0 4px; font-size: 24px; line-height: 1.2; }
+#start > p { margin: 14px 0; color: var(--muted); }
+#start nav { display: flex; gap: 16px; }
+#drop { display: grid; place-content: center; justify-items: center; gap: 12px; min-height: 260px; padding: 24px; border: 2px dashed var(--line); border-radius: 12px; text-align: center; }
+#drop strong { font-size: 20px; line-height: 1.2; }
+#drop p { margin: 0; color: var(--muted); max-width: 46ch; }
+body.dragging #drop { border-color: var(--accent); }
+body.dragging { box-shadow: inset 0 0 0 4px var(--accent); }
+#problem { margin: 16px 20px 0; color: var(--bad); }
+
+#steps { padding: 16px 20px 40px; }
+.step { margin-bottom: 12px; background: var(--sheet); border: 1px solid var(--line); border-radius: 8px; scroll-margin-top: 130px; }
+.step, #track li { --tone: var(--muted); }
+.step[data-state=work], #track [data-state=work] { --tone: var(--accent); }
+.step[data-state=review], #track [data-state=review] { --tone: var(--warn); }
+.step[data-state=done], #track [data-state=done] { --tone: var(--good); }
+.step[data-state=error], #track [data-state=error] { --tone: var(--bad); }
+.step:not([data-state=pending]) { border-color: var(--tone); }
+.step[data-state=done] > .bar { background: color-mix(in srgb, var(--good) 10%, transparent); border-radius: 7px; }
+.badge { padding: 1px 10px; border: 1px solid var(--tone); border-radius: 99px; color: var(--tone); font-size: 13px; font-weight: 600; white-space: nowrap; }
+[data-state=work] > .bar .badge { animation: pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .5; } }
+@media (prefers-reduced-motion: reduce) { .badge { animation: none !important; } }
+.step > .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 16px; }
+.step h2 { margin: 0; font-size: 16px; }
+.step h2 button { padding: 0; border: 0; background: none; font-weight: 600; display: flex; align-items: center; gap: 10px; }
+.mark { display: inline-grid; place-items: center; flex: none; width: 26px; height: 26px; border: 2px solid var(--tone); border-radius: 50%; font-size: 13px; font-weight: 600; color: var(--tone); }
+[data-state=done] > .bar .mark { background: var(--good); color: var(--sheet); }
+.fold:not(.plain)::after { content: "▾"; color: var(--muted); font-weight: 400; }
+.fold[aria-expanded=false]:not(.plain)::after { content: "▸"; }
+.sum { flex: 1 1 200px; min-width: 0; color: var(--muted); font-size: 14px; }
+[data-state=error] > .bar .sum { color: var(--bad); }
+.buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.time { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.step > .body { padding: 0 16px 16px; border-top: 1px solid var(--line); }
+.substeps { display: grid; gap: 4px; margin: 0; padding: 12px 0 0; list-style: none; font-size: 14px; }
+.substeps li { display: flex; gap: 10px; }
+.substeps li::before { content: "○"; width: 1em; text-align: center; color: var(--muted); }
+.substeps [data-state=done]::before { content: "✓"; color: var(--good); }
+.substeps [data-state=work]::before { content: "●"; color: var(--accent); }
+.substeps [data-state=error]::before { content: "!"; color: var(--bad); font-weight: 700; }
+.substeps span { color: var(--muted); }
+
+.pager { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 12px 0; }
+.pager .group { display: flex; align-items: center; gap: 6px; }
+.pager input[type=number] { width: 5em; font: inherit; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--desk); color: var(--ink); }
+.pager [aria-pressed=true] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+#chips { display: flex; flex-wrap: wrap; gap: 4px; max-height: 98px; margin-bottom: 12px; overflow-y: auto; padding: 2px; }
+#chips button { min-width: 34px; padding: 1px 6px; font-size: 13px; font-variant-numeric: tabular-nums; border-bottom-width: 3px; }
+#chips [data-state=done] { border-bottom-color: var(--good); }
+#chips [data-state=work] { border-bottom-color: var(--accent); }
+#chips [data-state=part] { border-bottom-color: var(--warn); }
+#chips [data-state=error] { border-bottom-color: var(--bad); }
+#chips [aria-current=true] { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+.part { margin: 12px 0 8px; font-size: 16px; }
+.part button { margin-left: 6px; }
+.page { border: 1px solid var(--line); border-radius: 6px; margin-bottom: 8px; background: var(--desk); }
+.page > .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 14px; }
+.page .fold { padding: 0; border: 0; background: none; font-weight: 600; }
+.page .fold:disabled { opacity: 1; }
+.note { flex: 1; min-width: 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.note.error { color: var(--bad); }
+.sides { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 16px; padding: 0 14px 14px; }
+.sides.single { grid-template-columns: minmax(0, 1fr); }
+.scan { position: sticky; top: 100px; align-self: start; }
+.scan img { display: block; max-width: 100%; max-height: calc(100vh - 120px); min-height: 120px; margin: 0 auto; background: #fff; border: 1px solid var(--line); }
+.single .scan { position: static; }
+.single .scan img { max-height: none; }
+.ir { min-width: 0; padding: 14px 16px; background: var(--sheet); border: 1px solid var(--line); border-radius: 6px; }
+
+.owner { margin-top: 14px; }
+.owner h3 { margin: 0 0 8px; font-size: 14px; }
+.owner h3 span { color: var(--muted); font-weight: 400; }
+.owner fieldset { display: grid; grid-template-columns: minmax(120px, 220px) minmax(0, 1fr) auto; align-items: baseline; gap: 8px 12px; margin: 0; padding: 0; border: 0; }
+.owner label { font-size: 14px; overflow-wrap: anywhere; }
+.owner textarea { width: 100%; min-height: 0; padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--desk); color: var(--ink); font: inherit; field-sizing: content; resize: vertical; }
+.owner textarea::placeholder { color: var(--muted); font-style: italic; }
+.owner select { width: 100%; padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--desk); color: var(--ink); font: inherit; }
+.owner h3 button { margin-left: 6px; font-weight: 400; }
+.body > .add { margin: 14px 0 0; }
+.choices legend { padding: 0; font-weight: 600; font-size: 14px; }
+.choices .belongs { margin: 4px 0 0; font-size: 14px; }
+.owner .doubt { grid-column: 2 / -1; color: var(--warn); font-size: 13px; }
+.owner p, .hint { margin: 10px 0 0; color: var(--muted); font-size: 14px; }
+.person { margin-top: 10px; }
+.choices { display: grid; gap: 2px; margin: 10px 0 0; padding: 0; border: 0; }
+.choices label { display: flex; align-items: baseline; gap: 10px; padding: 6px 8px; border-radius: 6px; }
+.choices label:hover { background: var(--desk); }
+.choices span span { color: var(--muted); }
+.choices input[type=search] { font: inherit; width: min(100%, 340px); margin: 6px 8px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--desk); color: var(--ink); }
+[contenteditable] { border-radius: 3px; outline-offset: 1px; }
+[contenteditable]:hover { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+p.text[contenteditable]:empty::before { content: "Порожній текст, його не буде збережено"; color: var(--muted); font-style: italic; }
+.add { margin: 0 8px 18px 0; padding: 3px 10px; font-size: 13px; }
+.table .add { margin-top: 6px; margin-bottom: 0; }
+.text { margin: 0 0 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.table { margin: 0 0 18px; }
+.table h3 { margin: 0 0 6px; font-size: 14px; }
+.table p { margin: 0; color: var(--muted); }
+.table p.error { color: var(--bad); }
+.wide { overflow-x: auto; }
+table { border-collapse: collapse; font-size: 13px; line-height: 1.35; font-variant-numeric: tabular-nums; }
+th, td { padding: 4px 8px; border: 1px solid var(--line); text-align: left; vertical-align: top; white-space: pre-wrap; min-width: 28px; max-width: 32ch; overflow-wrap: break-word; }
+td.repeated { color: var(--muted); font-style: italic; }
+th { background: var(--desk); font-weight: 600; }
+@media (max-width: 760px) {
+  .sides { grid-template-columns: minmax(0, 1fr); }
+  .scan { position: static; }
+  .scan img { max-height: 50vh; }
+  #track { flex-wrap: wrap; }
+  #track li { flex: 1 1 40%; }
+  header { position: static; }
+  .owner fieldset { grid-template-columns: minmax(0, 1fr); }
+  .owner .doubt { grid-column: 1; }
+}
+</style>
+</head>
+<body>
+<input type="file" id="file" hidden accept=".pdf,image/png,image/jpeg,image/webp,image/tiff,image/bmp,image/gif">
+
+<header hidden>
+  <div class="top">
+    <div class="doc"><div class="name" id="name"></div><div id="status" role="status"></div><div id="queue"></div></div>
+    <button id="stop">Зупинити</button>
+    <button id="copy">Копіювати все</button>
+    <button id="txt">Зберегти .txt</button>
+    <button id="json">Зберегти .json</button>
+    <button id="other">Інший файл</button>
+    <a href="/patients" target="_blank">Пацієнти</a>
+    <a href="/admin" target="_blank">Поля</a>
+  </div>
+  <ol id="track" aria-label="Кроки"></ol>
+</header>
+
+<main>
+  <p id="problem" role="alert" hidden></p>
+  <section id="start">
+    <h1>Витягнути дані з документа</h1>
+    <nav><a href="/patients">Пацієнти</a><a href="/admin">Поля (адмін)</a></nav>
+    <p id="known"></p>
+    <div id="drop">
+      <strong>Перетягніть документ сюди</strong>
+      <p>PDF або зображення</p>
+      <button id="pick" class="primary">Вибрати файл</button>
+    </div>
+  </section>
+
+  <div id="steps" hidden>
+    <section class="step" id="read"><div class="body">
+      <ul class="substeps"></ul>
+      <div class="pager">
+        <div class="group">
+          <button id="back" class="small" aria-label="Попередня сторінка">◀</button>
+          <label>Сторінка <input type="number" id="at" min="1"></label><span id="of"></span>
+          <button id="forth" class="small" aria-label="Наступна сторінка">▶</button>
+        </div>
+        <div class="group"><button id="one" class="small">По одній</button><button id="all" class="small">Списком</button></div>
+        <div class="group" id="folds"><button id="unfold" class="small">Розгорнути всі</button><button id="foldup" class="small">Згорнути всі</button></div>
+        <div class="group"><button id="scan" class="small">Скан</button><button id="text" class="small">Текст</button></div>
+      </div>
+      <div id="chips" role="group" aria-label="Сторінки"></div>
+      <div id="pages"></div>
+    </div></section>
+    <section class="step" id="clinic"><div class="body"></div></section>
+    <section class="step" id="patient"><div class="body"></div></section>
+    <section class="step" id="clinic_match"><div class="body"></div></section>
+    <section class="step" id="patient_match"><div class="body"></div></section>
+  </div>
+</main>
+
+<script src="/static/patients.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, className, text) => {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+};
+const OWNERS = { clinic: "Клініка", patient: "Пацієнт", document: "Документ" };
+const STEPS = {
+  read: "Витягування IR", clinic: "Екстракція клініки", patient: "Екстракція пацієнта", clinic_match: "Матчинг клініки", patient_match: "Матчинг пацієнта",
+};
+const ORDER = Object.keys(STEPS);
+const LOOKS_FOR = { clinic: ["clinic"], patient: ["patient", "document"] };
+const MATCHES = { clinic_match: "clinic", patient_match: "patient" };
+const STATUSES = { pending: "Pending", work: "In progress", review: "Waiting for review", done: "Completed", error: "Помилка" };
+
+let doc = null;
+let abort = null;
+let step = "";
+let loading = false;
+
+const view = { one: true, scan: true, text: true, at: 0 };
+try { Object.assign(view, JSON.parse(localStorage.getItem("view")), { at: 0 }); } catch {}
+
+function problem(text) {
+  $("problem").textContent = text || "";
+  $("problem").hidden = !text;
+}
+
+async function open(file) {
+  if (!file || loading) return;
+  if (doc && doc.pages.some(p => p.blocks) && doc.passed < ORDER.length && !confirm("Відкрити інший файл? Результат ще не збережено в базі, його буде втрачено.")) return;
+  abort?.abort();
+  problem();
+  loading = true;
+  $("pick").disabled = $("other").disabled = true;
+  $("pick").textContent = "Завантаження…";
+  try {
+    const response = await fetch("/api/documents?name=" + encodeURIComponent(file.name), { method: "POST", body: file });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body.detail || "Не вдалося відкрити файл.");
+    doc = {
+      ...body, tokens: [0, 0], documents: [], fields: {}, choices: {}, people: [], times: {}, errors: {}, open: { read: true },
+      passed: 0, ready: false, drawn: 0,
+      pages: Array.from({ length: body.pages }, (_, i) => sheet(i + 1)),
+    };
+    view.at = 0;
+    build();
+    scrollTo(0, 0);
+  } catch (error) {
+    problem(error instanceof TypeError ? "Сервер не відповідає. Перевірте, чи запущено app.py." : error.message);
+  } finally {
+    loading = false;
+    $("pick").disabled = $("other").disabled = false;
+    $("pick").textContent = "Вибрати файл";
+  }
+}
+
+const sheet = (n, part = 0, parts = 1) => ({ n, part, parts, version: Date.now(), state: "idle", blocks: null, failed: {}, open: false });
+const label = page => `Сторінка ${page.n}` + (page.parts > 1 ? `, частина ${page.part + 1}` : "");
+const tablesLeft = page => (page.blocks || []).filter(b => b.type === "table" && !b.columns).length;
+const complete = page => !!page.blocks && !tablesLeft(page);
+
+const describe = {
+  read() {
+    const done = doc.pages.filter(complete).length, sum = `Сторінок: ${done} з ${doc.pages.length}`;
+    if (doc.ready || doc.passed) {
+      const left = done < doc.pages.length, title = doc.documents.length === 1 && doc.documents[0].title ? `. ${doc.documents[0].title}` : "";
+      return { sum: sum + (left ? ". Прочитано не все" : title), again: left ? ["Продовжити", () => read([])] : ["Прочитати знову", readAgain] };
+    }
+    const some = doc.pages.some(p => p.blocks || p.state === "error");
+    return { sum: some ? sum + ". Прочитано не все" : "Модель читає текст і таблиці з кожної сторінки", start: [some ? "Продовжити" : "Почати", () => read([])] };
+  },
+  clinic: () => describeFields("clinic", "Модель шукає клініку в підтвердженому тексті"),
+  patient: () => describeFields("patient", "Модель шукає пацієнта в підтвердженому тексті"),
+  clinic_match: () => describeMatch("clinic_match", "Пошук цієї клініки в базі"),
+  patient_match: () => doc.passed === ORDER.length ? { sum: "Документ збережено в базі", again: ["Знайти ще раз", () => start("patient_match")] }
+    : describeMatch("patient_match", doc.people.length ? "У базі збережено попередню версію" : "Пошук цього пацієнта в базі та збереження документа"),
+};
+
+function describeFields(name, waiting) {
+  const owner = LOOKS_FOR[name][0], entries = doc.documents.flatMap((_, index) => entriesOf(index, owner));
+  const all = doc.documents.flatMap((_, index) => LOOKS_FOR[name].flatMap(owner => entriesOf(index, owner))).flatMap(entry => entry.fields);
+  const lost = owner === "patient" ? doc.documents.reduce((sum, _, index) => sum + (hasClinics(index) ? entriesOf(index, owner).filter(one => !one.clinic).length : 0), 0) : 0;
+  const sum = !all.length ? "Адмін не створив таких полів" : (entries.length > 1 ? `${owner === "clinic" ? "Клінік" : "Пацієнтів"}: ${entries.length}. ` : "")
+    + `Знайдено полів: ${all.filter(field => field.value.trim()).length} з ${all.length}` + (lost ? `. Без клініки: ${lost}` : "");
+  return { sum: reached(name) ? sum : doc.database ? waiting : "Потрібна база даних: впишіть DATABASE_URL у .env", start: ["Витягти поля", () => start(name)], again: ["Витягти знову", () => start(name)] };
+}
+
+function describeMatch(name, waiting) {
+  const owner = MATCHES[name], choices = (doc.choices[owner] || []).flat(), open = choices.some(one => one.choice === null);
+  const count = kind => choices.filter(one => kind === "found" ? typeof one.choice === "number" : one.choice === kind).length;
+  const sum = choices.length > 1 ? [["знайдено в базі", "found"], ["нових", "new"], ["без клініки", "none"]].filter(([, kind]) => count(kind)).map(([text, kind]) => `${text}: ${count(kind)}`).join(", ")
+    : { new: "Нова клініка", none: "Без клініки" }[choices[0]?.choice] || "Знайдено в базі";
+  return {
+    sum: !reached(name) ? waiting : open ? (owner === "clinic" ? "Виберіть клініку" : "Виберіть пацієнта") : doc.passed > ORDER.indexOf(name) ? sum : "Перевірте вибір і підтвердьте",
+    blocked: open, start: ["Знайти в базі", () => start(name)], again: ["Знайти ще раз", () => start(name)],
+  };
+}
+
+const reached = name => ORDER.indexOf(name) < doc.passed || (ORDER.indexOf(name) === doc.passed && doc.ready);
+
+function stepOf(name) {
+  const { sum, start, again, blocked } = describe[name](), at = ORDER.indexOf(name);
+  if (abort && step === name) return { state: "work", sum: name === "read" ? sum.replace(". Прочитано не все", "") : "Працює…" };
+  const state = at < doc.passed ? "done" : reached(name) ? "review" : "pending";
+  const buttons = state === "review" ? [["Approve", () => approve(name), true, blocked], again]
+    : state === "done" ? [again] : at === doc.passed && (at === 0 || doc.database) ? [[...start, true]] : [];
+  const failed = at === doc.passed && doc.errors[name];
+  return { state: failed ? "error" : state, sum: failed || sum, buttons: abort ? [] : buttons };
+}
+
+function back(name) {
+  const at = ORDER.indexOf(name);
+  if (at < doc.passed) {
+    Object.assign(doc, { passed: at, ready: true });
+    refresh();
+  }
+  refreshSteps();
+}
+
+const clock = ms => ms < 60000 ? `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)} с` : `${Math.floor(ms / 60000)} хв ${Math.round(ms % 60000 / 1000)} с`;
+const timeOf = name => clock(abort && step === name ? Date.now() - answered.start : doc.times[name] || 0);
+
+const frames = Object.fromEntries(Object.entries(STEPS).map(([name, title], index) => {
+  const section = $(name), body = section.querySelector(".body"), bar = el("div", "bar"), heading = el("h2"), fold = el("button", "fold");
+  const mark = el("span", "mark", index + 1), badge = el("span", "badge"), sum = el("span", "sum"), time = el("span", "time"), buttons = el("span", "buttons");
+  body.id = `${name}-body`;
+  fold.setAttribute("aria-controls", body.id);
+  fold.append(mark, title);
+  fold.onclick = () => { doc.open[name] = body.hidden; refreshSteps(); };
+  heading.append(fold);
+  bar.append(heading, badge, sum, time, buttons);
+  section.prepend(bar);
+  const item = el("li"), link = el("button", "", `${index + 1}. ${title}`);
+  link.onclick = () => goTo(name);
+  const status = el("small");
+  link.append(status);
+  item.append(link);
+  $("track").append(item);
+  return [name, { section, body, fold, mark, badge, status, sum, time, buttons, item, index }];
+}));
+
+function goTo(name) {
+  doc.open[name] = true;
+  refreshSteps();
+  frames[name].section.scrollIntoView({ behavior: "smooth" });
+}
+
+function refreshSteps() {
+  for (const [name, frame] of Object.entries(frames)) {
+    const { state, sum, buttons = [] } = stepOf(name);
+    frame.section.dataset.state = frame.item.dataset.state = state;
+    frame.mark.textContent = state === "done" ? "✓" : state === "error" ? "!" : frame.index + 1;
+    frame.badge.textContent = frame.status.textContent = STATUSES[state];
+    frame.sum.textContent = sum;
+    frame.time.textContent = state === "work" || (doc.times[name] && state !== "pending") ? timeOf(name) : "";
+    if (state === "work") frame.item.setAttribute("aria-current", "step"); else frame.item.removeAttribute("aria-current");
+    const key = buttons.map(([text]) => text).join();
+    if (frame.shown !== key) {
+      frame.shown = key;
+      frame.buttons.replaceChildren(...buttons.map(([text, , primary]) => el("button", primary ? "primary" : "small", text)));
+    }
+    buttons.forEach(([, action, , blocked], i) => Object.assign(frame.buttons.children[i], { onclick: action, disabled: !!blocked }));
+    frame.body.hidden = !doc.open[name];
+    frame.fold.setAttribute("aria-expanded", !frame.body.hidden);
+  }
+}
+
+const substep = (state, text, detail) => {
+  const item = el("li");
+  item.dataset.state = state;
+  item.append(text);
+  if (detail) item.append(" ", el("span", "", detail));
+  return item;
+};
+
+function refreshRead() {
+  const working = abort && step === "read", pages = doc.pages.filter(p => p.blocks).length, total = doc.pages.length;
+  const tables = doc.pages.flatMap(p => p.blocks || []).filter(b => b.type === "table"), ready = tables.filter(b => b.columns).length;
+  const reading = doc.pages.filter(p => p.state === "reading").map(p => p.n);
+  const failed = doc.pages.filter(p => p.state === "error").map(p => p.n);
+  const state = (done, begun) => done ? "done" : working && begun ? "work" : "idle";
+  $("read").querySelector(".substeps").replaceChildren(
+    substep(failed.length && !working ? "error" : state(pages === total, true), `Текст і місця таблиць: ${pages} з ${total}`,
+      failed.length ? `не прочитано сторінки ${failed.join(", ")}` : reading.length ? `зараз сторінка ${reading.join(", ")}` : ""),
+    substep(!working && pages && ready < tables.length ? "error" : state(pages === total && ready === tables.length, pages > 0), `Таблиці по клітинках: ${ready} з ${tables.length}`,
+      pages < total && pages ? "нові таблиці ще можуть з'явитися" : ""),
+    substep(state(doc.documents.length > 0, pages === total), "Збірка документа"));
+}
+
+function refresh() {
+  doc.pages.forEach(refreshPage);
+  const [input, output] = doc.tokens.map(n => n.toLocaleString("uk"));
+  $("status").textContent = doc.model + (doc.tokens[0] ? `. Токени: ${input} вхідних, ${output} вихідних` : "");
+  $("stop").hidden = !abort || step in MATCHES;
+  $("copy").disabled = $("txt").disabled = $("json").disabled = !!abort || !doc.pages.some(p => p.blocks);
+  refreshRead();
+  refreshSteps();
+  for (const name in LOOKS_FOR) showFields(name);
+  for (const name in MATCHES) showMatch(name);
+}
+
+function build() {
+  document.querySelector("header").hidden = $("steps").hidden = false;
+  $("start").hidden = true;
+  $("name").textContent = $("name").title = doc.name;
+  $("chips").replaceChildren(...doc.pages.map((page, position) => {
+    page.chip = el("button", "", page.parts > 1 ? `${page.n}.${page.part + 1}` : page.n);
+    page.chip.onclick = () => turnTo(position);
+    return page.chip;
+  }));
+  $("pages").replaceChildren(...doc.pages.flatMap(page => {
+    page.heading = el("h3", "part");
+    page.heading.hidden = true;
+    page.row = el("section", "page");
+    page.fold = el("button", "fold", label(page));
+    page.fold.onclick = () => { page.open = !page.open; arrange(); };
+    page.note = el("span", "note");
+    page.button = el("button", "small", "Прочитати ще раз");
+    page.button.onclick = () => {
+      if (page.edited && !confirm("Прочитати сторінку ще раз? Ваші виправлення на ній буде втрачено.")) return;
+      read([page.n]);
+    };
+    const bar = el("div", "bar");
+    bar.append(page.fold, page.note, page.button);
+    page.sides = null;
+    page.row.append(bar);
+    return [page.heading, page.row];
+  }));
+  $("chips").hidden = doc.pages.length < 2;
+  $("at").max = doc.pages.length;
+  $("of").textContent = `з ${doc.pages.length}`;
+  arrange();
+  refresh();
+}
+
+const visible = (page, position = doc.pages.indexOf(page)) => view.one ? position === view.at : page.open;
+
+function openSides(page) {
+  page.sides = el("div", "sides");
+  page.scan = el("div", "scan");
+  const img = el("img");
+  img.alt = label(page);
+  img.src = `/api/documents/${doc.id}/pages/${page.n}.jpg?part=${page.part}&of=${page.parts}&v=${page.version}`;
+  img.loading = "lazy";
+  page.scan.append(img);
+  page.body = el("div", "ir");
+  page.sides.append(page.scan, page.body);
+  page.row.append(page.sides);
+  show(page);
+}
+
+function arrange() {
+  try { localStorage.setItem("view", JSON.stringify({ one: view.one, scan: view.scan, text: view.text })); } catch {}
+  view.at = Math.max(0, Math.min(view.at, doc.pages.length - 1));
+  doc.pages.forEach((page, position) => {
+    const seen = visible(page, position);
+    page.row.hidden = view.one && !seen;
+    if (seen && !page.sides) openSides(page);
+    if (page.sides) {
+      page.sides.hidden = !seen;
+      page.scan.hidden = !view.scan;
+      page.body.hidden = !view.text;
+      page.sides.className = "sides" + (view.scan && view.text ? "" : " single");
+    }
+    page.fold.disabled = view.one;
+    page.fold.className = view.one ? "fold plain" : "fold";
+    page.fold.setAttribute("aria-expanded", seen);
+    page.chip.setAttribute("aria-current", position === view.at);
+  });
+  $("at").value = view.at + 1;
+  $("back").disabled = view.at === 0;
+  $("forth").disabled = view.at === doc.pages.length - 1;
+  $("folds").hidden = view.one;
+  for (const [id, on] of [["one", view.one], ["all", !view.one], ["scan", view.scan], ["text", view.text]]) $(id).setAttribute("aria-pressed", on);
+  const chip = doc.pages[view.at].chip;
+  if (chip.offsetTop < $("chips").scrollTop || chip.offsetTop + chip.offsetHeight > $("chips").scrollTop + $("chips").clientHeight) $("chips").scrollTop = chip.offsetTop - 30;
+  headings();
+}
+
+function turnTo(position) {
+  view.at = Math.max(0, Math.min(position, doc.pages.length - 1));
+  if (!view.one) doc.pages[view.at].open = true;
+  arrange();
+  if (!view.one) doc.pages[view.at].row.scrollIntoView({ block: "center" });
+}
+
+function showPage(number) {
+  doc.open.read = true;
+  refreshSteps();
+  turnTo(doc.pages.findIndex(page => page.n === number));
+  $("chips").scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+function refreshPage(page) {
+  const left = tablesLeft(page), bad = page.state === "error" || (!abort && left > 0);
+  page.note.className = "note" + (bad ? " error" : "");
+  page.note.textContent =
+    page.state === "error" ? page.message
+    : page.state === "reading" ? "Модель читає сторінку…"
+    : complete(page) ? (page.edited ? "Прочитано, виправлено вручну" : "Прочитано")
+    : page.blocks ? (abort ? `Залишилося таблиць: ${left}` : `Не прочитано таблиць: ${left}`)
+    : abort && step === "read" ? "У черзі" : "Ще не прочитано";
+  page.button.hidden = !page.blocks && page.state !== "error";
+  page.button.disabled = !!abort;
+  page.chip.dataset.state = bad ? "error" : page.state === "reading" ? "work" : complete(page) ? "done" : page.blocks ? "part" : "";
+  page.chip.title = `${label(page)}: ${page.note.textContent}`;
+}
+
+function headings() {
+  doc.pages.forEach((page, position) => {
+    const index = doc.documents.findIndex(d => d.first === position + 1);
+    page.heading.hidden = view.one || doc.documents.length < 2 || index < 0;
+    if (!page.heading.hidden) page.heading.replaceChildren(...titleOf(index));
+  });
+}
+
+function titleOf(index) {
+  const { title, first, last } = doc.documents[index];
+  const name = `${index + 1}. ${title || "Без назви"}`;
+  const [pdf, txt] = [el("button", "small", "PDF"), el("button", "small", ".txt")];
+  pdf.onclick = () => download(`/api/documents/${doc.id}/sheets/${first}-${last}.pdf`, name + ".pdf");
+  txt.onclick = () => save(partText(parts()[index]) + "\n", name + ".txt", "text/plain;charset=utf-8");
+  return [name, pdf, txt];
+}
+
+const FORMS = {
+  date: [/^(\d{4}-\d\d-\d\d|\d{1,2}\.\d{1,2}\.\d{4})$/, "Дату не розпізнано. Впишіть її як 1990-09-22, інакше вона не допоможе знайти пацієнта."],
+  integer: [/^[-+]?\d+$/, "Тут має бути ціле число без одиниць."],
+  decimal: [/^[-+]?\d+([.,]\d+)?$/, "Тут має бути число без одиниць."],
+};
+function doubtOf(field) {
+  const [form, text] = FORMS[field.type] || [];
+  return form && field.value.split("\n").some(value => value.trim() && !form.test(value.trim())) ? text : "";
+}
+
+const eachDocument = make => doc.documents.flatMap((_, index) => {
+  const heading = el("h3", "part");
+  if (doc.documents.length > 1) heading.append(...titleOf(index));
+  return [...(doc.documents.length > 1 ? [heading] : []), ...make(index)];
+});
+
+function outdated(name, ...depends) {
+  const place = $(name).querySelector(".body"), state = JSON.stringify([doc.id, !!abort, reached(name), doc.documents.length, ...depends]);
+  if (place.shown === state) return null;
+  place.shown = state;
+  return place;
+}
+
+function showFields(name) {
+  const working = abort && step === name;
+  const place = outdated(name, working && doc.finding, doc.drawn);
+  if (!place) return;
+  if (!reached(name) && !working) {
+    place.replaceChildren(el("p", "hint", "Почнеться, коли буде підтверджено попередній крок. Знайдені значення можна буде виправити."));
+    return;
+  }
+  place.replaceChildren(...eachDocument(index => LOOKS_FOR[name].filter(owner => owner !== "document" || entriesOf(index, owner)[0]?.fields.length)
+    .flatMap(owner => ownerBoxes(name, index, owner))));
+}
+
+const entriesOf = (index, owner) => doc.fields[index]?.[owner] || [];
+const filled = entry => entry.fields.some(field => field.value.trim());
+const hasClinics = index => entriesOf(index, "clinic").some(filled);
+let keys = 0;
+
+const called = entry => entry.fields.filter(field => field.identify && field.type === "varchar").map(field => field.value.trim()).filter(Boolean).join(" ")
+  || entry.fields.find(field => field.value.trim())?.value.trim() || "";
+const numbered = (index, owner, n) => OWNERS[owner] + (entriesOf(index, owner).length > 1 ? ` ${n + 1}` : "");
+const clinicOf = (index, entry) => entriesOf(index, "clinic").find(clinic => clinic.key === entry.clinic);
+const clinicName = (index, clinic) => called(clinic) || `${numbered(index, "clinic", entriesOf(index, "clinic").indexOf(clinic))} без назви`;
+
+function ownerBoxes(of, index, owner) {
+  const working = abort && step === of, now = working && doc.finding?.index === index && doc.finding.owner === owner;
+  if (working && !doc.finding?.done?.includes(`${index}${owner}`)) {
+    const box = el("div", "owner"), heading = el("h3", "", OWNERS[owner]);
+    heading.append(" ", el("span", "", now ? "шукаю…" : "у черзі"));
+    box.append(heading);
+    return [box];
+  }
+  const entries = entriesOf(index, owner), boxes = entries.map((_, n) => entryBox(of, index, owner, n));
+  if (owner !== "document" && entries[0]?.fields.length && !abort) {
+    const more = el("button", "add", owner === "clinic" ? "Додати клініку" : "Додати пацієнта");
+    more.onclick = () => changeEntries(of, () => entries.push({
+      key: ++keys, added: true, clinic: null, fields: entries[0].fields.map(field => ({ ...field, value: "", page: null, edited: false })),
+    }));
+    boxes.push(more);
+  }
+  return boxes;
+}
+
+function changeEntries(name, change) {
+  change();
+  doc.drawn++;
+  back(name);
+  refresh();
+}
+
+function entryBox(of, index, owner, at) {
+  const entries = entriesOf(index, owner), entry = entries[at], found = entry.fields;
+  const box = el("div", "owner"), heading = el("h3", "", numbered(index, owner, at));
+  box.append(heading);
+  if (entries.length > 1 && !abort) {
+    const remove = el("button", "small", "Прибрати");
+    remove.setAttribute("aria-label", `Прибрати: ${numbered(index, owner, at)}`);
+    remove.onclick = () => {
+      if (filled(entry) && !confirm(`Прибрати «${called(entry)}» з цього документа?`)) return;
+      changeEntries(of, () => entries.splice(at, 1));
+    };
+    heading.append(" ", remove);
+  }
+  if (!found.length) {
+    box.append(el("p", "", "Полів ще немає. Їх створює адмін."));
+    return box;
+  }
+  const set = el("fieldset");
+  set.disabled = !!abort;
+  if (owner === "patient" && hasClinics(index)) {
+    const name = el("label", "", "Належить до клініки"), select = el("select"), doubt = el("div", "doubt", "У документі не видно, до якої клініки належить пацієнт. Виберіть її.");
+    select.id = name.htmlFor = `clinic-${index}-${at}`;
+    select.append(new Option("Без клініки", ""), ...entriesOf(index, "clinic").filter(filled).map(clinic => new Option(clinicName(index, clinic), clinic.key)));
+    select.value = clinicOf(index, entry) ? entry.clinic : "";
+    doubt.hidden = !!select.value;
+    select.onchange = () => {
+      Object.assign(entry, { clinic: +select.value || null, moved: true });
+      doubt.hidden = true;
+      back(of);
+    };
+    set.append(name, select, el("span"), doubt);
+  }
+  found.forEach((field, n) => {
+    const name = el("label", "", field.name), value = el("textarea"), where = el("span"), doubt = el("div", "doubt");
+    value.id = name.htmlFor = `field-${index}-${owner}-${at}-${n}`;
+    value.rows = 1;
+    value.value = field.value;
+    value.placeholder = "Не знайдено в документі";
+    if (field.multiple) value.title = "Може бути кілька значень: кожне з нового рядка";
+    const check = () => { doubt.textContent = doubtOf(field); doubt.hidden = !doubt.textContent; };
+    check();
+    value.oninput = () => {
+      Object.assign(field, { value: value.value, edited: true });
+      check();
+      back(of);
+    };
+    if (field.page) {
+      const go = el("button", "small", `стор. ${field.page}`);
+      go.type = "button";
+      go.title = "Показати сторінку, де це написано";
+      go.onclick = () => showPage(field.page);
+      where.append(go);
+    }
+    set.append(name, value, where, doubt);
+  });
+  box.append(set);
+  return box;
+}
+
+function showMatch(name) {
+  const owner = MATCHES[name], saved = owner === "patient" && doc.passed === ORDER.length;
+  const place = outdated(name, saved && doc.people, doc.choices[owner]?.map(all => all.map(one => one.options.map(option => option.id))), doc.drawn);
+  if (!place) return;
+  if (saved) {
+    place.replaceChildren(...eachDocument(index => doc.people[index].map((_, n) => savedCard(index, n))));
+  } else if (!reached(name)) {
+    place.replaceChildren(el("p", "hint", owner === "clinic" ? "Порівнює клініку з тими, що вже є в базі." : "Порівнює пацієнта з тими, що вже є в базі. Документ записується в базу лише після Approve у цьому кроці."));
+  } else {
+    place.replaceChildren(...eachDocument(index => doc.choices[owner][index].map((_, n) => choiceBox(name, index, n))));
+  }
+}
+
+function savedCard(index, n) {
+  const card = el("div", "person");
+  card.append(patientCard(doc.people[index][n], chosen => {
+    doc.people = doc.people.map((all, i) => i === index ? all.map((one, k) => k === n ? chosen : one) : all);
+    refresh();
+  }));
+  return card;
+}
+
+const FOUND = {
+  matched: "Знайдено в базі.", created: "У базі такого запису немає.", confirmed: "Цей документ уже збережено, і його пацієнта вибрали вручну.",
+  review: "У базі є схожі записи. Виберіть правильний.", unidentified: "Недостатньо даних, щоб упізнати. Впишіть їх у кроці екстракції або виберіть самі.",
+};
+
+function choiceBox(name, index, n) {
+  const owner = MATCHES[name], one = doc.choices[owner][index][n], box = el("fieldset", "choices"), clinic = owner === "clinic", entry = entriesOf(index, owner)[n];
+  box.disabled = !!abort;
+  if (entriesOf(index, owner).length > 1) box.append(el("legend", "", `${numbered(index, owner, n)}: ${called(entry) || "без імені"}`));
+  if (!clinic && hasClinics(index)) {
+    const line = el("p", "belongs", "Належить до клініки: "), own = clinicOf(index, entry);
+    line.append(el("b", "", own ? clinicName(index, own) : "не вибрано"));
+    box.append(line);
+  }
+  const values = entry.fields.filter(field => field.value.trim()).map(field => `${field.name}: ${field.value.trim().split("\n").join(", ")}`);
+  box.append(el("p", "hint", `${FOUND[one.status]} У документі: ${values.join("; ") || "нічого не знайдено"}.`));
+  const add = (value, title, detail) => {
+    const line = el("label"), radio = el("input"), text = el("span", "", title);
+    Object.assign(radio, { type: "radio", name: `${name}-${index}-${n}`, checked: one.choice === value });
+    radio.onchange = () => { one.choice = value; back(name); };
+    if (detail) text.append(" ", el("span", "", detail));
+    line.append(radio, text);
+    box.append(line);
+  };
+  for (const { id, name: title, about, clinics, agree, differ } of one.options) {
+    add(id, title, [about, clinics?.length ? `клініка: ${clinics.map(one => one.name).join(", ")}` : "", agree.length ? `збігається: ${agree.join(", ")}` : "", differ.length ? `відрізняється: ${differ.join(", ")}` : ""].filter(Boolean).join("; "));
+  }
+  add("new", clinic ? "Нова клініка" : "Новий пацієнт", "створити новий запис");
+  add("none", clinic ? "Без клініки" : "Вибрати пізніше", clinic ? "" : "документ чекатиме на сторінці «Пацієнти»");
+  if (!clinic) box.append(...searchPatient(one));
+  return box;
+}
+
+function searchPatient(one) {
+  const input = el("input"), found = el("div");
+  input.type = "search";
+  input.placeholder = "Знайти іншого пацієнта";
+  input.setAttribute("aria-label", input.placeholder);
+  let latest = 0;
+  input.oninput = async () => {
+    const mine = ++latest;
+    const people = input.value.trim() ? await api("/api/patients?q=" + encodeURIComponent(input.value)).catch(error => { problem(error.message); return []; }) : [];
+    if (mine !== latest) return;
+    found.replaceChildren(...people.filter(person => !one.options.some(({ id }) => id === person.id)).slice(0, 8).map(person => {
+      const button = el("button", "add", [person.name, person.about].filter(Boolean).join(", "));
+      button.type = "button";
+      button.onclick = () => {
+        one.options.push({ ...person, agree: [], differ: [] });
+        one.choice = person.id;
+        refresh();
+      };
+      return button;
+    }));
+  };
+  return [input, found];
+}
+
+function touched(page) {
+  page.edited = true;
+  refreshPage(page);
+  back("read");
+}
+
+const answered = { at: 0, start: 0 };
+
+async function watchQueue(mine) {
+  for (let second = 0; abort === mine; second++) {
+    refreshSteps();
+    if (second % 3 === 0 && !(step in MATCHES)) {
+      const response = await fetch("/api/queue").catch(() => null);
+      const requests = response?.ok ? (await response.json()).requests : null;
+      if (abort !== mine) break;
+      const waited = Math.round((Date.now() - answered.at) / 1000);
+      $("queue").textContent = `Чекаємо відповіді моделі ${Math.floor(waited / 60)}:${String(waited % 60).padStart(2, "0")}`
+        + (requests ? `. Запитів на сервері разом з іншими програмами: ${requests}` : "");
+      $("queue").className = requests > 2 && waited > 20 ? "busy" : "";
+    }
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+  if (!abort) $("queue").textContent = "";
+}
+
+async function work(name, task) {
+  if (abort) return;
+  const mine = abort = new AbortController();
+  const current = doc;
+  step = name;
+  answered.at = answered.start = Date.now();
+  current.open[name] = true;
+  delete current.errors[name];
+  problem();
+  redraw();
+  refresh();
+  watchQueue(mine);
+  try {
+    await task(mine.signal);
+  } catch (error) {
+    if (!mine.signal.aborted) current.errors[name] = error instanceof TypeError ? "Сервер не відповідає." : error.message;
+  }
+  if (name === "read") current.ready = current.documents.length > 0;
+  current.times[name] = Date.now() - answered.start;
+  for (const page of current.pages) if (page.state === "reading") page.state = "idle";
+  if (abort === mine) { abort = null; $("queue").textContent = ""; }
+  arrange();
+  redraw();
+  refresh();
+}
+
+const redraw = () => doc.pages.forEach(show);
+
+async function stream(path, body, signal, index) {
+  const current = doc;
+  const response = await fetch(`/api/documents/${current.id}/${path}`, {
+    method: "POST", signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const { detail } = await response.json().catch(() => ({}));
+    throw new Error(typeof detail === "string" ? detail : "Помилка сервера.");
+  }
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "", end = null;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const lines = (buffer + value).split("\n");
+    buffer = lines.pop();
+    for (const line of lines) {
+      const event = JSON.parse(line);
+      if (event.type === "end") end = event;
+      if (event.type !== "reading" && event.type !== "finding") answered.at = Date.now();
+      handle(current, { index, ...event });
+    }
+    if (doc === current) refresh();
+  }
+  if (!end) throw new Error("З'єднання обірвалося, результат неповний.");
+  if (end.message) throw new Error(end.message);
+}
+
+function read(redo) {
+  const current = doc;
+  return work("read", async signal => {
+    if (redo.length) Object.assign(current, { documents: [], passed: 0, ready: false });
+    for (const page of current.pages) {
+      if (redo.includes(page.n)) {
+        Object.assign(page, { blocks: null, edited: false });
+      }
+      page.state = "idle";
+      page.failed = {};
+      show(page);
+    }
+    refresh();
+    await stream("read", { redo }, signal);
+  });
+}
+
+function readAgain() {
+  if (doc.pages.some(p => p.edited) && !confirm("Прочитати все знову? Ваші виправлення тексту й таблиць буде втрачено.")) return;
+  read([...new Set(doc.pages.map(p => p.n))]);
+}
+
+async function approve(name) {
+  const current = doc;
+  if (name === "read") {
+    const unread = doc.pages.reduce((sum, page) => sum + tablesLeft(page), 0);
+    if (unread && !confirm(`Не прочитано таблиць: ${unread}. Підтвердити документ без них?`)) return;
+  }
+  if (name === "patient_match") return store();
+  Object.assign(current, { passed: ORDER.indexOf(name) + 1, ready: false });
+  current.open[name] = false;
+  const next = ORDER[current.passed];
+  if (!current.database) return refresh();
+  await start(next);
+}
+
+async function start(name) {
+  const current = doc;
+  await (name in MATCHES ? find(name) : extract(name));
+  if (doc === current && !abort && current.ready && nothingToReview(name)) await approve(name);
+}
+
+const nothingToReview = name => name === "clinic_match" ? nothingToReview("clinic")
+  : name in LOOKS_FOR && !Object.values(doc.fields).some(found => LOOKS_FOR[name].some(owner => found[owner]?.some(entry => entry.fields.length)));
+
+function restart(current, name) {
+  Object.assign(current, { passed: ORDER.indexOf(name), ready: false });
+  frames[name].section.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+const checked = entry => entry.fields.map(({ id, value, page }) => ({ id, value, page }));
+
+function extract(name) {
+  const current = doc;
+  restart(current, name);
+  current.finding = { done: [] };
+  return work(name, async signal => {
+    for (const [index, part] of parts().entries()) {
+      const body = { step: name, title: part.title || "", sheets: contents(part), clinics: name === "clinic" ? [] : current.fields[index].clinic.map(checked) };
+      await stream("extract", body, signal, index);
+    }
+    current.ready = true;
+  });
+}
+
+function find(name) {
+  const current = doc, owner = MATCHES[name];
+  restart(current, name);
+  return work(name, async () => {
+    const found = await api(`/api/documents/${current.id}/match/${owner}`, {
+      documents: parts().map(({ first, last }, index) => ({ first, last, entries: current.fields[index][owner].map(checked) })),
+    });
+    current.choices[owner] = owner === "clinic" ? found.map(all => all.map(one => one.status === "unidentified" ? { ...one, choice: "none" } : one)) : found;
+    current.drawn++;
+    current.ready = true;
+  });
+}
+
+function store() {
+  const current = doc;
+  const ready = (owner, index) => current.fields[index][owner].map((entry, n) => {
+    const { choice, options } = current.choices[owner][index][n];
+    return { fields: checked(entry), choice, seen: options.map(({ id }) => id) };
+  });
+  const clinicAt = (index, entry) => { const at = current.fields[index].clinic.findIndex(({ key }) => key === entry.clinic); return at < 0 ? null : at; };
+  return work("patient_match", async () => {
+    current.people = await api(`/api/documents/${current.id}/save`, {
+      documents: parts().map((part, index) => ({
+        title: part.title || "", first: part.first, last: part.last, sheets: contents(part), fields: current.fields[index].document.flatMap(checked),
+        clinics: ready("clinic", index), patients: ready("patient", index).map((one, n) => ({ ...one, clinic: clinicAt(index, current.fields[index].patient[n]) })),
+      })),
+    });
+    current.passed = ORDER.length;
+  });
+}
+
+function keepTyped(old, fresh, clinics) {
+  const left = [...old], single = old.length === 1 && fresh.length === 1;
+  const same = (a, b) => a.fields.some(field => field.value.trim() && !field.edited && field.identify && b.fields.some(one => one.id === field.id && one.value === field.value));
+  const differ = (a, b) => a.fields.some(field => field.value.trim() && !field.edited && field.identify && b.fields.some(one => one.id === field.id && one.value.trim() && one.value !== field.value));
+  const result = fresh.map(entry => {
+    const at = left.findIndex(one => single || (same(one, entry) && !differ(one, entry)));
+    if (at < 0) return entry;
+    const [before] = left.splice(at, 1);
+    const kept = before.moved && (before.clinic === null || clinics.some(({ key }) => key === before.clinic));
+    return {
+      ...entry, key: before.key, ...(kept ? { clinic: before.clinic, moved: true } : {}),
+      fields: entry.fields.map(field => before.fields.find(one => one.id === field.id && one.edited && one.value.trim()) || field),
+    };
+  });
+  const typed = left.filter(entry => entry.fields.some(field => field.edited && field.value.trim()));
+  return [...result.filter(entry => !typed.length || filled(entry) || !entry.fields.length), ...typed];
+}
+
+function handle(owner, event) {
+  if (event.type === "sheets") {
+    const at = owner.pages.findIndex(p => p.n === event.page);
+    if (event.count > 1 || owner.pages[at].parts !== event.count) {
+      const old = owner.pages.filter(p => p.n === event.page).length;
+      owner.pages.splice(at, old, ...Array.from({ length: event.count }, (_, i) => sheet(event.page, i, event.count)));
+      if (doc === owner) build();
+    }
+    return;
+  }
+  if (event.type === "finding") owner.finding = { ...owner.finding, index: event.index, owner: event.owner };
+  if (event.type === "fields") {
+    const known = (owner.fields[event.index] ||= {});
+    known[event.owner] = keepTyped(known[event.owner] || [], event.entries.map(({ fields, clinic }) => ({ key: ++keys, clinic: known.clinic?.[clinic]?.key ?? null, fields })), known.clinic || []);
+    owner.finding.done.push(`${event.index}${event.owner}`);
+    owner.drawn++;
+  }
+  if (event.type === "tokens") owner.tokens = [owner.tokens[0] + event.input, owner.tokens[1] + event.output];
+  if (event.type === "documents") owner.documents = event.documents;
+  if (event.type === "split_error" && doc === owner) problem(`Не вдалося поділити файл на документи. ${event.message}`);
+  const page = owner.pages.find(p => p.n === event.page && p.part === event.part);
+  if (!page) return;
+  if (event.type === "reading") page.state = "reading";
+  if (event.type === "sheet") Object.assign(page, { state: "read", blocks: joined(page.blocks, event.blocks) });
+  if (event.type === "sheet_error") Object.assign(page, { state: "error", message: event.message });
+  if (event.type === "table_error") page.failed[event.index] = event.message;
+  show(page);
+}
+
+function joined(old, fresh) {
+  if (!old) return fresh;
+  return [...fresh.map((block, i) => old[i]?.type === block.type && (block.type === "text" || old[i].columns) ? old[i] : block), ...old.slice(fresh.length)];
+}
+
+function editable(page, node, name, changed) {
+  if (abort) return node;
+  node.contentEditable = "plaintext-only";
+  node.setAttribute("role", "textbox");
+  node.setAttribute("aria-label", name);
+  node.spellcheck = false;
+  node.oninput = () => { changed(node.innerText.replace(/\n$/, "")); touched(page); };
+  return node;
+}
+
+function addButton(page, text, add) {
+  const button = el("button", "add", text);
+  button.onclick = () => {
+    add();
+    touched(page);
+    show(page);
+  };
+  return button;
+}
+
+function show(page) {
+  if (!page.body) return;
+  const blocks = page.blocks || [];
+  page.body.replaceChildren(...blocks.map((block, index) => {
+    if (block.type === "text") return editable(page, el("p", "text", block.text), "Текст", text => { block.text = text; });
+    const box = el("div", "table");
+    if (block.title) box.append(editable(page, el("h3", "", block.title), "Назва таблиці", text => { block.title = text; }));
+    if (block.columns) {
+      const wide = el("div", "wide");
+      wide.append(grid(block, page));
+      box.append(wide);
+      if (!abort) box.append(addButton(page, "Додати рядок", () => block.rows.push(block.columns.map(() => ""))));
+    } else if (page.failed[index]) {
+      box.append(el("p", "error", `Таблицю не прочитано. ${page.failed[index]}`));
+    } else {
+      box.append(el("p", "", abort ? "Таблиця в черзі…" : "Таблицю ще не прочитано."));
+    }
+    return box;
+  }));
+  if (page.blocks && !abort) page.body.append(addButton(page, "Додати текст", () => page.blocks.push({ type: "text", text: "" })));
+}
+
+function header(columns) {
+  const paths = columns.map(name => name.split(" > "));
+  const depth = Math.max(...paths.map(path => path.length));
+  return Array.from({ length: depth }, (_, level) => paths.map((path, i) => ({
+    text: path[level] || "",
+    same: level < depth - 1 && i > 0 && !!path[level] && path.slice(0, level + 1).join(" > ") === paths[i - 1].slice(0, level + 1).join(" > "),
+  })));
+}
+
+function grid(block, page) {
+  const { columns, rows } = block;
+  const repeated = new Set(block.inherited.map(String));
+  const table = el("table"), head = table.createTHead(), body = table.createTBody();
+  header(columns).forEach((line, level, { length }) => {
+    const row = head.insertRow();
+    line.forEach(({ text, same }, c) => {
+      if (same) {
+        row.lastChild.colSpan++;
+        return;
+      }
+      const cell = el("th", "", text);
+      row.append(editable(page, cell, "Назва стовпця", now => {
+        for (let i = c; i < c + cell.colSpan; i++) {
+          const path = columns[i].split(" > ");
+          while (path.length < length) path.push("");
+          path[level] = now.replace(/\s+/g, " ").replaceAll(" > ", " ").trim();
+          columns[i] = path.join(" > ").replace(/( > )+$/, "");
+        }
+      }));
+    });
+  });
+  rows.forEach((cells, r) => {
+    const row = body.insertRow();
+    cells.forEach((text, c) => {
+      const cell = row.insertCell();
+      cell.textContent = text;
+      if (repeated.has(`${r},${c}`)) {
+        cell.className = "repeated";
+        cell.title = "Підставлено за лінією або стрілкою";
+      }
+      editable(page, cell, `Рядок ${r + 1}, ${columns[c] || `стовпець ${c + 1}`}`, now => {
+        cells[c] = now;
+        if (!cell.className) return;
+        cell.className = cell.title = "";
+        block.inherited = block.inherited.filter(([row, column]) => row !== r || column !== c);
+      });
+    });
+  });
+  return table;
+}
+
+function cleaned(blocks) {
+  return (blocks || []).filter(block => block.type === "table" || block.text.trim()).map(block => {
+    if (!block.rows) return block;
+    const kept = block.rows.map((_, r) => r).filter(r => block.rows[r].some(cell => cell.trim()));
+    return {
+      ...block, rows: kept.map(r => block.rows[r]),
+      inherited: block.inherited.filter(([r]) => kept.includes(r)).map(([r, c]) => [kept.indexOf(r), c]),
+    };
+  });
+}
+const contents = part => part.pages.map(page => ({ page: page.n, part: page.part, blocks: cleaned(page.blocks) }));
+
+function tableText({ title, columns, rows }) {
+  if (!columns) return `${title}\n[таблицю не прочитано]`.trim();
+  const lines = [...header(columns).map(level => level.map(({ text, same }) => same ? "" : text)), ...rows]
+    .map(cells => cells.map(cell => cell.replace(/\s+/g, " ")));
+  const widths = columns.map((_, i) => Math.max(...lines.map(cells => cells[i].length)));
+  const text = lines.map(cells => cells.map((cell, i) => cell.padEnd(widths[i])).join(" | ").trimEnd()).join("\n");
+  return (title ? title + "\n" : "") + text;
+}
+
+function parts() {
+  const documents = doc.documents.length ? doc.documents : [{ title: null, first: 1, last: doc.pages.length }];
+  return documents.map((d, index) => ({
+    ...d, pages: doc.pages.slice(d.first - 1, d.last),
+    found: Object.fromEntries(Object.keys(OWNERS).map(owner => [owner, entriesOf(index, owner).filter(entry => entry.fields.length)])), index,
+  }));
+}
+
+const fieldsText = ({ found, index }) => Object.keys(OWNERS).flatMap(owner => found[owner].map((entry, n) => {
+  const lines = entry.fields.map(f => `${f.name}: ${f.value.trim().split("\n").join("; ") || "не знайдено"}`);
+  if (owner === "patient" && hasClinics(index)) lines.unshift(`Належить до клініки: ${clinicOf(index, entry) ? clinicName(index, clinicOf(index, entry)) : "не вибрано"}`);
+  return `[${numbered(index, owner, n)}]\n\n${lines.join("\n")}\n\n`;
+})).join("");
+const partText = part => fieldsText(part)
+  + part.pages.filter(p => p.blocks).map(p => `[${label(p)}]\n\n` + cleaned(p.blocks).map(b => b.type === "text" ? b.text : tableText(b)).join("\n\n")).join("\n\n");
+const plain = () => parts().map((part, i) =>
+  (part.title === null ? "" : `===== Документ ${i + 1}: ${part.title || "Без назви"} =====\n\n`) + partText(part)
+).join("\n\n\n") + "\n";
+const plainFields = entry => entry.fields.map(({ name, value, page }) => ({ name, value, page }));
+const json = () => JSON.stringify({
+  name: doc.name,
+  documents: parts().map(({ title, pages, found }) => ({
+    title,
+    fields: found.document.flatMap(plainFields),
+    clinics: found.clinic.map(entry => ({ fields: plainFields(entry) })),
+    patients: found.patient.map(entry => {
+      const at = found.clinic.findIndex(({ key }) => key === entry.clinic);
+      return { clinic: at < 0 ? null : at, fields: plainFields(entry) };
+    }),
+    pages: pages.map(p => ({ page: p.n, ...(p.parts > 1 ? { part: p.part + 1 } : {}), complete: complete(p), blocks: cleaned(p.blocks) })),
+  })),
+}, null, 2);
+
+function download(url, name) {
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name.replace(/[\\/:*?"<>|\n]+/g, "_");
+  link.click();
+}
+
+function save(content, name, type) {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  download(url, name);
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+const base = () => doc.name.replace(/\.[^.]+$/, "");
+
+$("stop").onclick = () => abort?.abort();
+$("back").onclick = () => turnTo(view.at - 1);
+$("forth").onclick = () => turnTo(view.at + 1);
+$("at").onchange = () => turnTo((parseInt($("at").value) || view.at + 1) - 1);
+$("one").onclick = () => { view.one = true; arrange(); };
+$("all").onclick = () => { view.one = false; doc.pages[view.at].open = true; arrange(); };
+$("unfold").onclick = () => { for (const page of doc.pages) page.open = true; arrange(); };
+$("foldup").onclick = () => { for (const page of doc.pages) page.open = false; arrange(); };
+for (const side of ["scan", "text"]) $(side).onclick = () => {
+  view[side] = !view[side];
+  if (!view.scan && !view.text) view[side === "scan" ? "text" : "scan"] = true;
+  arrange();
+};
+addEventListener("keydown", event => {
+  const turn = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+  if (!turn || !doc || !doc.open.read || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+  if (event.target.closest?.("input, textarea, select, [contenteditable], .wide")) return;
+  event.preventDefault();
+  turnTo(view.at + turn);
+});
+api("/api/fields").then(fields => {
+  const count = fields.filter(field => field.active).length;
+  $("known").textContent = count ? `Крім тексту й таблиць система витягне всі поля, які створив адмін: ${count}.`
+    : "Система ще не знає жодного поля, тому витягне лише текст і таблиці. Поля створює адмін.";
+}).catch(() => {});
+addEventListener("beforeunload", event => { if (doc && doc.passed < ORDER.length && doc.pages.some(p => p.blocks)) event.preventDefault(); });
+$("copy").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(plain());
+    $("copy").textContent = "Скопійовано";
+  } catch {
+    $("copy").textContent = "Не вдалося";
+  }
+  setTimeout(() => $("copy").textContent = "Копіювати все", 1500);
+};
+$("txt").onclick = () => save(plain(), base() + ".txt", "text/plain;charset=utf-8");
+$("json").onclick = () => save(json(), base() + ".json", "application/json");
+$("pick").onclick = $("other").onclick = () => $("file").click();
+$("file").onchange = event => { open(event.target.files[0]); event.target.value = ""; };
+
+let depth = 0;
+addEventListener("dragenter", () => { depth++; document.body.classList.add("dragging"); });
+addEventListener("dragleave", () => { if (--depth <= 0) { depth = 0; document.body.classList.remove("dragging"); } });
+addEventListener("dragover", event => event.preventDefault());
+addEventListener("drop", event => {
+  event.preventDefault();
+  depth = 0;
+  document.body.classList.remove("dragging");
+  open(event.dataTransfer.files[0]);
+});
+</script>
+</body>
+</html>
