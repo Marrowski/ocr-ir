@@ -1,65 +1,70 @@
 # OCR IR
 
-Вебзастосунок, який перетворює скани медичних документів на текст, таблиці та дані пацієнтів.
-Читає їх лише ваша власна мультимодальна LLM: без Tesseract, без текстового шару PDF і без
-хмарних сервісів.
+A web application that turns scanned medical documents into text, tables and patient data.
+The pages are read only by your own multimodal LLM: no Tesseract, no PDF text layer and no
+cloud services.
 
-**Версія 1.0.0**
+**Version 1.0.0**
 
-## Можливості
+## Features
 
-- **Текст і таблиці** з PDF та зображень, також рукописні. Таблиці розкладено по клітинках.
-- **Власні поля.** Система не знає жодного поля наперед: адмін сам створює те, що треба витягувати.
-- **Кілька клінік і пацієнтів** в одному документі. Кожен пацієнт прив'язується до своєї клініки.
-- **Матчинг** із тими, хто вже є в PostgreSQL. У сумнівних випадках вибирає людина.
-- **Перевірка на кожному кроці.** Усе можна виправити, а в базу документ потрапляє лише після
-  останнього підтвердження.
-- **Експорт** у `.txt` і `.json`.
+- **Text and tables** from PDFs and images, including handwriting. Tables are split into cells.
+- **Custom fields.** The system knows no fields in advance: an administrator creates the ones to
+  extract.
+- **Several clinics and patients** in one document. Every patient is assigned to their clinic.
+- **Matching** against the records already in PostgreSQL. Doubtful cases are decided by a person.
+- **Review at every step.** Everything can be corrected, and a document is stored in the database
+  only after the last approval.
+- **Export** to `.txt` and `.json`.
 
-## Як це працює
+The user interface is in Ukrainian.
+
+## How it works
 
 ```mermaid
 flowchart LR
-    A[Файл] --> B[1. Витягування IR]
-    B --> C[2. Екстракція клініки]
-    C --> D[3. Екстракція пацієнта]
-    D --> E[4. Матчинг клініки]
-    E --> F[5. Матчинг пацієнта]
+    A[File] --> B[1. IR extraction]
+    B --> C[2. Clinic extraction]
+    C --> D[3. Patient extraction]
+    D --> E[4. Clinic matching]
+    E --> F[5. Patient matching]
     F --> G[(PostgreSQL)]
 ```
 
-| Крок | Що відбувається | Модель |
+IR stands for intermediate representation: the full text and tables of a document.
+
+| Step | What happens | Uses the model |
 |---|---|---|
-| 1. Витягування IR | Читаються текст і таблиці з кожної сторінки | так |
-| 2. Екстракція клініки | Шукаються поля клінік у підтвердженому тексті | так |
-| 3. Екстракція пацієнта | Шукаються поля пацієнтів, їхні клініки та поля самого документа | так |
-| 4. Матчинг клініки | Клініки порівнюються з базою | ні |
-| 5. Матчинг пацієнта | Пацієнти порівнюються з базою, після підтвердження документ зберігається | ні |
+| 1. IR extraction | Reads the text and tables of every page | yes |
+| 2. Clinic extraction | Finds the clinic fields in the approved text | yes |
+| 3. Patient extraction | Finds the patient fields, each patient's clinic and the fields of the document itself | yes |
+| 4. Clinic matching | Compares the clinics with the database | no |
+| 5. Patient matching | Compares the patients with the database; the document is stored after approval | no |
 
-Кожен крок має статус:
+Every step has a status:
 
-| Статус | Колір | Значення |
+| Status | Color | Meaning |
 |---|---|---|
-| Pending | сірий | ще не почався |
-| In progress | синій | працює |
-| Waiting for review | жовтий | чекає на Approve |
-| Completed | зелений | підтверджено |
+| Pending | grey | not started yet |
+| In progress | blue | running |
+| Waiting for review | yellow | waiting for Approve |
+| Completed | green | approved |
 
-**Approve** запускає наступний крок. Якщо виправити вже підтверджений крок, він знову чекає на
-Approve, а наступні стають Pending.
+**Approve** starts the next step. If you correct a step that was already approved, it waits for
+Approve again and the following steps go back to Pending.
 
-## Технології
+## Tech stack
 
-Python, FastAPI, LangGraph, Pydantic, OpenCV, pypdfium2, PostgreSQL, HTML і JavaScript без
-фреймворків. Модель підключається через OpenAI-сумісний API.
+Python, FastAPI, LangGraph, Pydantic, OpenCV, pypdfium2, PostgreSQL, and plain HTML and JavaScript
+without a framework. The model is connected through an OpenAI-compatible API.
 
-## Встановлення
+## Installation
 
-Потрібні:
+Requirements:
 
 - Python 3.13
-- PostgreSQL (розробка велася на версії 18)
-- сервер з OpenAI-сумісним API та моделлю, яка читає зображення
+- PostgreSQL (developed with version 18)
+- a server with an OpenAI-compatible API and a model that can read images
 
 ```bash
 git clone git@github.com:Marrowski/ocr-ir.git
@@ -74,109 +79,113 @@ Windows:
 copy .env.example .env
 ```
 
-Linux або macOS:
+Linux or macOS:
 
 ```bash
 .venv/bin/python -m pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Створіть порожню базу даних:
+Create an empty database:
 
 ```bash
 createdb -U postgres ocr_ir
 ```
 
-Заповніть `.env` і запустіть застосунок. Таблиці він створить сам.
+Fill in `.env` and start the application. It creates the tables itself.
+
+Windows:
 
 ```powershell
 .venv\Scripts\python app.py
 ```
 
+Linux or macOS:
+
 ```bash
 .venv/bin/python app.py
 ```
 
-Відкрийте http://localhost:8765.
+Open http://localhost:8765.
 
-## Налаштування
+## Configuration
 
-| Змінна | Обов'язкова | Опис |
+| Variable | Required | Description |
 |---|---|---|
-| `LLM_BASE_URL` | так | Адреса API, наприклад `http://localhost:8080/v1` |
-| `LLM_MODEL` | ні | Назва моделі на сервері. Типово `strata` |
-| `LLM_API_KEY` | якщо сервер вимагає | Ключ доступу |
-| `LLM_CA_CERT` | ні | Файл CA, якщо сервер має HTTPS із власним сертифікатом |
-| `DATABASE_URL` | для кроків 2–5 | Рядок підключення до PostgreSQL. Без нього витягуються лише текст і таблиці |
-| `ADMIN_PASSWORD` | ні | Пароль для змін на сторінці полів. Без нього сторінка відкрита |
+| `LLM_BASE_URL` | yes | API address, for example `http://localhost:8080/v1` |
+| `LLM_MODEL` | no | Name of the model on the server. Defaults to `strata` |
+| `LLM_API_KEY` | if the server needs one | Access key |
+| `LLM_CA_CERT` | no | CA file, if the server uses HTTPS with its own certificate |
+| `DATABASE_URL` | for steps 2–5 | PostgreSQL connection string. Without it only text and tables are extracted |
+| `ADMIN_PASSWORD` | no | Password for changing fields. Without it the fields page is open |
 
-`.env` містить секрети й не потрапляє в репозиторій.
+`.env` holds secrets and is not part of the repository.
 
-## Використання
+## Usage
 
-### 1. Створіть поля
+### 1. Create the fields
 
-На сторінці http://localhost:8765/admin адмін описує, що шукати в документах:
+On http://localhost:8765/admin the administrator describes what to look for in documents:
 
-| Параметр | Опис |
+| Setting | Description |
 |---|---|
-| Назва | Як поле називається в системі |
-| Підказка | Як його називають у документах. Її бачить модель |
-| Чиє | Документа, клініки чи пацієнта |
-| Тип | `varchar`, `integer`, `decimal`, `date`, `phone` або `email` |
-| Впізнавати за цим полем | Чи використовувати поле для матчингу |
-| Кілька значень | Нове значення додається до попередніх, а не замінює їх |
+| Name | What the field is called in the system |
+| Hint | What documents call it. The model sees this text |
+| Owner | The document, the clinic or the patient |
+| Type | `varchar`, `integer`, `decimal`, `date`, `phone` or `email` |
+| Recognize by this field | Whether the field is used for matching |
+| Several values | A new value is added to the earlier ones instead of replacing them |
 
-Для початку вистачить таких полів:
+These fields are enough to start:
 
-| Назва | Чиє | Тип | Впізнавати |
+| Name | Owner | Type | Recognize by it |
 |---|---|---|---|
-| Назва клініки | клініки | `varchar` | так |
-| Ім'я | пацієнта | `varchar` | так |
-| Прізвище | пацієнта | `varchar` | так |
-| Дата народження | пацієнта | `date` | так |
+| Clinic name | clinic | `varchar` | yes |
+| First name | patient | `varchar` | yes |
+| Last name | patient | `varchar` | yes |
+| Date of birth | patient | `date` | yes |
 
-Без полів клініки кроки 2 і 4 проходять самі, а пацієнтів нема до чого прив'язати.
+Without clinic fields, steps 2 and 4 pass by themselves and patients cannot be assigned to a clinic.
 
-### 2. Завантажте документ
+### 2. Upload a document
 
-Підтримуються PDF, PNG, JPG, WebP, TIFF, BMP і GIF. Натисніть «Почати» й перевіряйте результат
-кожного кроку. Прочитаний текст, клітинки таблиць і знайдені значення правляться на місці.
+PDF, PNG, JPG, WebP, TIFF, BMP and GIF are supported. Press «Почати» (Start) and review the result
+of every step. The text, table cells and extracted values can be edited in place.
 
-### 3. Переглядайте пацієнтів
+### 3. Browse the patients
 
-Сторінка http://localhost:8765/patients показує пацієнтів, їхні клініки, документи та попередні
-значення. Шукати можна за будь-якими даними пацієнта або за клінікою.
+http://localhost:8765/patients lists the patients with their clinics, documents and earlier values.
+You can search by any patient data or by clinic.
 
-## Правила матчингу
+## Matching rules
 
-Поле `varchar` без цифр, позначене «впізнавати», вважається ім'ям. Решта позначених полів (дата,
-номер, телефон, email) є підтвердженням.
+A `varchar` field without digits that is marked for recognition is treated as a name. The other
+marked fields (date, number, phone, email) are treated as proof.
 
-- **Знайдено:** збіглися ім'я та хоча б одне підтвердження, і ніщо не суперечить.
-- **Вибирає людина:** збіглося лише ім'я, лише частина даних, або щось суперечить.
-- **Новий пацієнт:** нікого схожого немає.
+- **Found:** the name and at least one proof agree, and nothing contradicts them.
+- **A person decides:** only the name agrees, only part of the data agrees, or something contradicts.
+- **New patient:** nobody similar is in the database.
 
-Інший телефон чи email не є суперечністю, а інша дата народження є. Клініка збігається вже за
-самою назвою.
+A different phone or email is not a contradiction; a different date of birth is. For a clinic, an
+equal name is enough.
 
-## Структура проєкту
+## Project structure
 
-| Файл | Призначення |
+| File | Purpose |
 |---|---|
-| `app.py` | Вебсервер і API |
-| `pipeline.py` | Графи LangGraph, промпти й перевірка відповідей моделі |
-| `ruling.py` | Пошук ліній, клітинок і стрілок у таблицях |
-| `matching.py` | Правила матчингу |
-| `db.py` | Робота з PostgreSQL |
-| `schema.sql` | Таблиці бази, застосовується при кожному запуску |
-| `static/` | Сторінки застосунку |
+| `app.py` | Web server and API |
+| `pipeline.py` | LangGraph graphs, prompts and validation of the model's answers |
+| `ruling.py` | Finds lines, cells and arrows in tables |
+| `matching.py` | Matching rules |
+| `db.py` | PostgreSQL access |
+| `schema.sql` | Database tables, applied at every start |
+| `static/` | Application pages |
 
-У базі немає стовпців для конкретних полів. Кожне значення лежить у таблиці `facts` разом із полем
-і документом, з якого воно взяте. Таблиця `mentions` пов'язує документ із його клініками та
-пацієнтами, а пацієнта з клінікою.
+The database has no columns for particular fields. Every value is a row in `facts`, together with
+its field and the document it came from. The `mentions` table links a document to its clinics and
+patients, and a patient to a clinic.
 
-## Формат JSON
+## JSON format
 
 ```json
 {
@@ -193,19 +202,20 @@ createdb -U postgres ocr_ir
 }
 ```
 
-- `clinic` це номер клініки в списку `clinics`, від 0, або `null`.
-- Блок сторінки має вигляд `{"type": "text", "text"}` або
+- `clinic` is the index of the clinic in `clinics`, starting at 0, or `null`.
+- A page block is either `{"type": "text", "text"}` or
   `{"type": "table", "title", "columns", "rows", "inherited"}`.
-- `inherited` перелічує клітинки, значення яких підставлено за проведеною лінією чи стрілкою.
-- Позначка `[x]` означає вибраний варіант, `[illegible]` означає нерозбірливий текст.
+- `inherited` lists the cells whose values were filled in from a drawn line or arrow.
+- `[x]` marks a chosen option, `[illegible]` marks text that could not be read.
 
-## Приватність і обмеження
+## Privacy and limitations
 
-- Сторінки документів надсилаються лише на сервер із `LLM_BASE_URL`.
-- Самі файли зберігаються тільки в пам'яті застосунку. У базі лишаються текст і витягнуті дані.
-- Застосунок слухає лише `127.0.0.1`. Входу для користувачів немає, тому не відкривайте його в
-  мережу без захищеного проксі.
-- Значення, якого немає в тексті документа, відхиляється, але рукопис модель може прочитати
-  неправильно. Важливі дані звіряйте з оригіналом.
-- Один файл вважається одним документом. Поділ файлу на кілька документів вмикає
-  `SPLIT_FILES = True` у `pipeline.py`.
+- Document pages are sent only to the server in `LLM_BASE_URL`.
+- Uploaded files are kept only in the application's memory. The database keeps the text and the
+  extracted data.
+- The application listens only on `127.0.0.1` and has no user accounts, so do not expose it to a
+  network without a secured proxy.
+- A value that does not appear in the document's text is rejected, but the model can still misread
+  handwriting. Check important data against the original.
+- One file is treated as one document. To split a file into several documents, set
+  `SPLIT_FILES = True` in `pipeline.py`.
