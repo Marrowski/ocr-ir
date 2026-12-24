@@ -9,3 +9,5 @@ python-dotenv>=1.2
 opencv-python-headless>=4.10
 numpy>=2
 psycopg[binary]>=3.2
+langgraph-checkpoint-postgres>=3.3,<4
+psycopg-pool>=3.3

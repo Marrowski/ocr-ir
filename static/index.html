@@ -55,6 +55,13 @@ header { position: sticky; top: 0; z-index: 2; background: var(--sheet); border-
 #drop p { margin: 0; color: var(--muted); max-width: 46ch; }
 body.dragging #drop { border-color: var(--accent); }
 body.dragging { box-shadow: inset 0 0 0 4px var(--accent); }
+#unfinished { margin: 0 0 20px; }
+#unfinished h2 { margin: 0 0 8px; font-size: 16px; }
+#unfinished ul { margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: 8px; background: var(--sheet); }
+#unfinished li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; padding: 8px 14px; }
+#unfinished li + li { border-top: 1px solid var(--line); }
+#unfinished a { overflow-wrap: anywhere; }
+#unfinished span { flex: 1; min-width: 200px; color: var(--muted); font-size: 14px; }
 #problem { margin: 16px 20px 0; color: var(--bad); }
 
 #steps { padding: 16px 20px 40px; }
@@ -175,6 +182,7 @@ th { background: var(--desk); font-weight: 600; }
     <button id="txt">Зберегти .txt</button>
     <button id="json">Зберегти .json</button>
     <button id="other">Інший файл</button>
+    <a href="#">Усі документи</a>
     <a href="/patients" target="_blank">Пацієнти</a>
     <a href="/admin" target="_blank">Поля</a>
   </div>
@@ -187,6 +195,7 @@ th { background: var(--desk); font-weight: 600; }
     <h1>Витягнути дані з документа</h1>
     <nav><a href="/patients">Пацієнти</a><a href="/admin">Поля (адмін)</a></nav>
     <p id="known"></p>
+    <section id="unfinished" hidden><h2>Документи в роботі</h2><ul></ul></section>
     <div id="drop">
       <strong>Перетягніть документ сюди</strong>
       <p>PDF або зображення</p>
@@ -250,24 +259,16 @@ function problem(text) {
 
 async function open(file) {
   if (!file || loading) return;
-  if (doc && doc.pages.some(p => p.blocks) && doc.passed < ORDER.length && !confirm("Відкрити інший файл? Результат ще не збережено в базі, його буде втрачено.")) return;
-  abort?.abort();
   problem();
   loading = true;
   $("pick").disabled = $("other").disabled = true;
   $("pick").textContent = "Завантаження…";
   try {
+    if (!await flush()) return;
     const response = await fetch("/api/documents?name=" + encodeURIComponent(file.name), { method: "POST", body: file });
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(body.detail || "Не вдалося відкрити файл.");
-    doc = {
-      ...body, tokens: [0, 0], documents: [], fields: {}, choices: {}, people: [], times: {}, errors: {}, open: { read: true },
-      passed: 0, ready: false, drawn: 0,
-      pages: Array.from({ length: body.pages }, (_, i) => sheet(i + 1)),
-    };
-    view.at = 0;
-    build();
-    scrollTo(0, 0);
+    await load(body.id);
   } catch (error) {
     problem(error instanceof TypeError ? "Сервер не відповідає. Перевірте, чи запущено app.py." : error.message);
   } finally {
@@ -275,6 +276,44 @@ async function open(file) {
     $("pick").disabled = $("other").disabled = false;
     $("pick").textContent = "Вибрати файл";
   }
+}
+
+async function load(id) {
+  const given = await api("/api/documents/" + id);
+  leave();
+  doc = { id, pages: [], open: {}, drawn: 0, errors: {} };
+  view.at = 0;
+  adopt(doc, given);
+  doc.open[given.running || ORDER[Math.min(doc.passed, ORDER.length - 1)]] = true;
+  if (location.hash.slice(1) !== id) location.hash = id;
+  build();
+  scrollTo(0, 0);
+  if (given.running) follow(given.running, signal => fetch(`/api/documents/${id}/events`, { signal }));
+}
+
+function leave() {
+  abort?.abort();
+  abort = null;
+  $("queue").textContent = "";
+}
+
+function adopt(current, given) {
+  const { name, model, database, started, tokens, times, documents, passed, statuses, error, records } = given;
+  const now = ORDER[passed], same = current.pages.length === given.sheets.length && given.sheets.every(({ page, part }, i) => current.pages[i].n === page && current.pages[i].part === part);
+  if (!same) current.pages = given.sheets.map(({ page, part }) => sheet(page, part, given.sheets.filter(one => one.page === page).length));
+  given.sheets.forEach(({ blocks }, i) => {
+    const page = current.pages[i];
+    page.blocks = blocks?.map(block => block.columns === null ? { type: block.type, title: block.title } : block) || null;
+    page.dirty = false;
+    if (page.state !== "error" || page.blocks) page.state = page.blocks ? "read" : "idle";
+  });
+  Object.assign(current, {
+    name, model, database, started, tokens, times, documents, passed, ready: statuses[now] === "review", errors: error ? { [now]: error } : {}, people: records,
+    fields: documents.map((_, i) => ({ clinic: given.clinics[i] || [], patient: given.patients[i] || [], document: given.fields[i] || [] })),
+    choices: { clinic: given.clinic_choices, patient: given.patient_choices },
+  });
+  current.drawn++;
+  if (!same && doc === current && $("start").hidden) build();
 }
 
 const sheet = (n, part = 0, parts = 1) => ({ n, part, parts, version: Date.now(), state: "idle", blocks: null, failed: {}, open: false });
@@ -287,7 +326,7 @@ const describe = {
     const done = doc.pages.filter(complete).length, sum = `Сторінок: ${done} з ${doc.pages.length}`;
     if (doc.ready || doc.passed) {
       const left = done < doc.pages.length, title = doc.documents.length === 1 && doc.documents[0].title ? `. ${doc.documents[0].title}` : "";
-      return { sum: sum + (left ? ". Прочитано не все" : title), again: left ? ["Продовжити", () => read([])] : ["Прочитати знову", readAgain] };
+      return { sum: sum + (left ? ". Прочитано не все" : title), again: left ? ["Прочитати решту", () => read([])] : ["Прочитати знову", readAgain] };
     }
     const some = doc.pages.some(p => p.blocks || p.state === "error");
     return { sum: some ? sum + ". Прочитано не все" : "Модель читає текст і таблиці з кожної сторінки", start: [some ? "Продовжити" : "Почати", () => read([])] };
@@ -295,7 +334,7 @@ const describe = {
   clinic: () => describeFields("clinic", "Модель шукає клініку в підтвердженому тексті"),
   patient: () => describeFields("patient", "Модель шукає пацієнта в підтвердженому тексті"),
   clinic_match: () => describeMatch("clinic_match", "Пошук цієї клініки в базі"),
-  patient_match: () => doc.passed === ORDER.length ? { sum: "Документ збережено в базі", again: ["Знайти ще раз", () => start("patient_match")] }
+  patient_match: () => doc.passed === ORDER.length ? { sum: "Документ збережено в базі", again: ["Знайти ще раз", () => again("patient_match")] }
     : describeMatch("patient_match", doc.people.length ? "У базі збережено попередню версію" : "Пошук цього пацієнта в базі та збереження документа"),
 };
 
@@ -305,7 +344,7 @@ function describeFields(name, waiting) {
   const lost = owner === "patient" ? doc.documents.reduce((sum, _, index) => sum + (hasClinics(index) ? entriesOf(index, owner).filter(one => !one.clinic).length : 0), 0) : 0;
   const sum = !all.length ? "Адмін не створив таких полів" : (entries.length > 1 ? `${owner === "clinic" ? "Клінік" : "Пацієнтів"}: ${entries.length}. ` : "")
     + `Знайдено полів: ${all.filter(field => field.value.trim()).length} з ${all.length}` + (lost ? `. Без клініки: ${lost}` : "");
-  return { sum: reached(name) ? sum : doc.database ? waiting : "Потрібна база даних: впишіть DATABASE_URL у .env", start: ["Витягти поля", () => start(name)], again: ["Витягти знову", () => start(name)] };
+  return { sum: reached(name) ? sum : doc.database ? waiting : "Потрібна база даних: впишіть DATABASE_URL у .env", start: ["Витягти поля", () => start(name)], again: ["Витягти знову", () => again(name)] };
 }
 
 function describeMatch(name, waiting) {
@@ -315,7 +354,7 @@ function describeMatch(name, waiting) {
     : { new: "Нова клініка", none: "Без клініки" }[choices[0]?.choice] || "Знайдено в базі";
   return {
     sum: !reached(name) ? waiting : open ? (owner === "clinic" ? "Виберіть клініку" : "Виберіть пацієнта") : doc.passed > ORDER.indexOf(name) ? sum : "Перевірте вибір і підтвердьте",
-    blocked: open, start: ["Знайти в базі", () => start(name)], again: ["Знайти ще раз", () => start(name)],
+    blocked: open, start: ["Знайти в базі", () => start(name)], again: ["Знайти ще раз", () => again(name)],
   };
 }
 
@@ -332,6 +371,7 @@ function stepOf(name) {
 }
 
 function back(name) {
+  schedule(name);
   const at = ORDER.indexOf(name);
   if (at < doc.passed) {
     Object.assign(doc, { passed: at, ready: true });
@@ -463,8 +503,8 @@ function openSides(page) {
   page.scan = el("div", "scan");
   const img = el("img");
   img.alt = label(page);
+  img.loading = view.one ? "eager" : "lazy";
   img.src = `/api/documents/${doc.id}/pages/${page.n}.jpg?part=${page.part}&of=${page.parts}&v=${page.version}`;
-  img.loading = "lazy";
   page.scan.append(img);
   page.body = el("div", "ir");
   page.sides.append(page.scan, page.body);
@@ -584,7 +624,6 @@ function showFields(name) {
 const entriesOf = (index, owner) => doc.fields[index]?.[owner] || [];
 const filled = entry => entry.fields.some(field => field.value.trim());
 const hasClinics = index => entriesOf(index, "clinic").some(filled);
-let keys = 0;
 
 const called = entry => entry.fields.filter(field => field.identify && field.type === "varchar").map(field => field.value.trim()).filter(Boolean).join(" ")
   || entry.fields.find(field => field.value.trim())?.value.trim() || "";
@@ -594,7 +633,7 @@ const clinicName = (index, clinic) => called(clinic) || `${numbered(index, "clin
 
 function ownerBoxes(of, index, owner) {
   const working = abort && step === of, now = working && doc.finding?.index === index && doc.finding.owner === owner;
-  if (working && !doc.finding?.done?.includes(`${index}${owner}`)) {
+  if (working) {
     const box = el("div", "owner"), heading = el("h3", "", OWNERS[owner]);
     heading.append(" ", el("span", "", now ? "шукаю…" : "у черзі"));
     box.append(heading);
@@ -604,7 +643,7 @@ function ownerBoxes(of, index, owner) {
   if (owner !== "document" && entries[0]?.fields.length && !abort) {
     const more = el("button", "add", owner === "clinic" ? "Додати клініку" : "Додати пацієнта");
     more.onclick = () => changeEntries(of, () => entries.push({
-      key: ++keys, added: true, clinic: null, fields: entries[0].fields.map(field => ({ ...field, value: "", page: null, edited: false })),
+      key: crypto.randomUUID(), moved: false, clinic: null, fields: entries[0].fields.map(field => ({ ...field, value: "", page: null, edited: false })),
     }));
     boxes.push(more);
   }
@@ -644,7 +683,7 @@ function entryBox(of, index, owner, at) {
     select.value = clinicOf(index, entry) ? entry.clinic : "";
     doubt.hidden = !!select.value;
     select.onchange = () => {
-      Object.assign(entry, { clinic: +select.value || null, moved: true });
+      Object.assign(entry, { clinic: select.value || null, moved: true });
       doubt.hidden = true;
       back(of);
     };
@@ -757,6 +796,7 @@ function searchPatient(one) {
 }
 
 function touched(page) {
+  page.dirty = true;
   page.edited = true;
   refreshPage(page);
   back("read");
@@ -781,39 +821,97 @@ async function watchQueue(mine) {
   if (!abort) $("queue").textContent = "";
 }
 
-async function work(name, task) {
+async function follow(name, request) {
   if (abort) return;
-  const mine = abort = new AbortController();
-  const current = doc;
-  step = name;
+  const mine = abort = new AbortController(), current = doc;
+  begins(current, name);
   answered.at = answered.start = Date.now();
-  current.open[name] = true;
-  delete current.errors[name];
   problem();
   redraw();
   refresh();
   watchQueue(mine);
+  let message = "";
   try {
-    await task(mine.signal);
+    message = await stream(current, await request(mine.signal));
   } catch (error) {
-    if (!mine.signal.aborted) current.errors[name] = error instanceof TypeError ? "Сервер не відповідає." : error.message;
+    message = error instanceof TypeError ? "Сервер не відповідає." : error.message;
   }
-  if (name === "read") current.ready = current.documents.length > 0;
-  current.times[name] = Date.now() - answered.start;
-  for (const page of current.pages) if (page.state === "reading") page.state = "idle";
-  if (abort === mine) { abort = null; $("queue").textContent = ""; }
+  if (abort !== mine) return;
+  const given = await api("/api/documents/" + current.id).catch(error => { message ||= error.message; return null; });
+  if (abort !== mine) return;
+  leave();
+  if (given) {
+    adopt(current, given);
+    if (current.passed < ORDER.length) current.open[ORDER[current.passed]] = true;
+  }
+  problem(message);
   arrange();
   redraw();
   refresh();
+  if (given?.running) follow(given.running, signal => fetch(`/api/documents/${current.id}/events`, { signal }));
+}
+
+function begins(current, name) {
+  if (step !== name) answered.start = Date.now();
+  step = name;
+  const at = ORDER.indexOf(name);
+  if (current.shownStep !== name) for (const earlier of ORDER.slice(0, at)) current.open[earlier] = false;
+  current.shownStep = name;
+  Object.assign(current, { passed: at, ready: false, finding: null });
+  current.open[name] = true;
+  delete current.errors[name];
+  current.drawn++;
+}
+
+async function act(name, body) {
+  if (abort || !await flush() || abort) return;
+  const id = doc.id;
+  await follow(name, signal => fetch(`/api/documents/${id}/run`, {
+    method: "POST", signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ step: name, ...body }),
+  }));
+}
+
+const saving = { name: "", timer: 0, queue: Promise.resolve(true), busy: 0 };
+
+function schedule(name) {
+  saving.name = name;
+  clearTimeout(saving.timer);
+  saving.timer = setTimeout(flush, 700);
+}
+
+function valuesOf(name) {
+  if (name === "read") return { sheets: doc.pages.filter(page => page.dirty).map(page => ({ page: page.n, part: page.part, blocks: page.blocks })) };
+  if (name === "clinic") return { clinics: doc.fields.map(found => found.clinic) };
+  if (name === "patient") return { patients: doc.fields.map(found => found.patient), fields: doc.fields.map(found => found.document) };
+  return { choices: doc.choices[MATCHES[name]].map(all => all.map(one => one.choice)) };
+}
+
+function flush() {
+  clearTimeout(saving.timer);
+  return saving.queue = saving.queue.then(async () => {
+    const name = saving.name;
+    if (!name) return true;
+    const pages = doc.pages.filter(page => page.dirty), body = { step: name, ...valuesOf(name) };
+    saving.name = "";
+    for (const page of pages) page.dirty = false;
+    saving.busy++;
+    try {
+      await api(`/api/documents/${doc.id}/correct`, body);
+      return true;
+    } catch (error) {
+      saving.name ||= name;
+      for (const page of pages) page.dirty = true;
+      problem(`Виправлення не збережено. ${error.message}`);
+      return false;
+    } finally {
+      saving.busy--;
+    }
+  });
 }
 
 const redraw = () => doc.pages.forEach(show);
 
-async function stream(path, body, signal, index) {
-  const current = doc;
-  const response = await fetch(`/api/documents/${current.id}/${path}`, {
-    method: "POST", signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-  });
+async function stream(current, response) {
   if (!response.ok) {
     const { detail } = await response.json().catch(() => ({}));
     throw new Error(typeof detail === "string" ? detail : "Помилка сервера.");
@@ -828,30 +926,23 @@ async function stream(path, body, signal, index) {
     for (const line of lines) {
       const event = JSON.parse(line);
       if (event.type === "end") end = event;
-      if (event.type !== "reading" && event.type !== "finding") answered.at = Date.now();
-      handle(current, { index, ...event });
+      if (!["reading", "finding", "document"].includes(event.type)) answered.at = Date.now();
+      handle(current, event);
     }
     if (doc === current) refresh();
   }
-  if (!end) throw new Error("З'єднання обірвалося, результат неповний.");
-  if (end.message) throw new Error(end.message);
+  if (!end) throw new Error("З'єднання обірвалося. Робота на сервері триває, оновіть сторінку.");
+  return end.message;
 }
 
 function read(redo) {
-  const current = doc;
-  return work("read", async signal => {
-    if (redo.length) Object.assign(current, { documents: [], passed: 0, ready: false });
-    for (const page of current.pages) {
-      if (redo.includes(page.n)) {
-        Object.assign(page, { blocks: null, edited: false });
-      }
-      page.state = "idle";
-      page.failed = {};
-      show(page);
-    }
-    refresh();
-    await stream("read", { redo }, signal);
-  });
+  if (!redo.length && !doc.ready && !doc.passed && !doc.errors.read) return act("read", { action: "start" });
+  for (const page of doc.pages) {
+    if (redo.includes(page.n)) Object.assign(page, { blocks: null, edited: false });
+    page.state = "idle";
+    page.failed = {};
+  }
+  return act("read", { action: "again", redo });
 }
 
 function readAgain() {
@@ -860,96 +951,15 @@ function readAgain() {
 }
 
 async function approve(name) {
-  const current = doc;
   if (name === "read") {
     const unread = doc.pages.reduce((sum, page) => sum + tablesLeft(page), 0);
     if (unread && !confirm(`Не прочитано таблиць: ${unread}. Підтвердити документ без них?`)) return;
   }
-  if (name === "patient_match") return store();
-  Object.assign(current, { passed: ORDER.indexOf(name) + 1, ready: false });
-  current.open[name] = false;
-  const next = ORDER[current.passed];
-  if (!current.database) return refresh();
-  await start(next);
+  await act(name, { action: "approve" });
 }
 
-async function start(name) {
-  const current = doc;
-  await (name in MATCHES ? find(name) : extract(name));
-  if (doc === current && !abort && current.ready && nothingToReview(name)) await approve(name);
-}
-
-const nothingToReview = name => name === "clinic_match" ? nothingToReview("clinic")
-  : name in LOOKS_FOR && !Object.values(doc.fields).some(found => LOOKS_FOR[name].some(owner => found[owner]?.some(entry => entry.fields.length)));
-
-function restart(current, name) {
-  Object.assign(current, { passed: ORDER.indexOf(name), ready: false });
-  frames[name].section.scrollIntoView({ behavior: "smooth", block: "nearest" });
-}
-
-const checked = entry => entry.fields.map(({ id, value, page }) => ({ id, value, page }));
-
-function extract(name) {
-  const current = doc;
-  restart(current, name);
-  current.finding = { done: [] };
-  return work(name, async signal => {
-    for (const [index, part] of parts().entries()) {
-      const body = { step: name, title: part.title || "", sheets: contents(part), clinics: name === "clinic" ? [] : current.fields[index].clinic.map(checked) };
-      await stream("extract", body, signal, index);
-    }
-    current.ready = true;
-  });
-}
-
-function find(name) {
-  const current = doc, owner = MATCHES[name];
-  restart(current, name);
-  return work(name, async () => {
-    const found = await api(`/api/documents/${current.id}/match/${owner}`, {
-      documents: parts().map(({ first, last }, index) => ({ first, last, entries: current.fields[index][owner].map(checked) })),
-    });
-    current.choices[owner] = owner === "clinic" ? found.map(all => all.map(one => one.status === "unidentified" ? { ...one, choice: "none" } : one)) : found;
-    current.drawn++;
-    current.ready = true;
-  });
-}
-
-function store() {
-  const current = doc;
-  const ready = (owner, index) => current.fields[index][owner].map((entry, n) => {
-    const { choice, options } = current.choices[owner][index][n];
-    return { fields: checked(entry), choice, seen: options.map(({ id }) => id) };
-  });
-  const clinicAt = (index, entry) => { const at = current.fields[index].clinic.findIndex(({ key }) => key === entry.clinic); return at < 0 ? null : at; };
-  return work("patient_match", async () => {
-    current.people = await api(`/api/documents/${current.id}/save`, {
-      documents: parts().map((part, index) => ({
-        title: part.title || "", first: part.first, last: part.last, sheets: contents(part), fields: current.fields[index].document.flatMap(checked),
-        clinics: ready("clinic", index), patients: ready("patient", index).map((one, n) => ({ ...one, clinic: clinicAt(index, current.fields[index].patient[n]) })),
-      })),
-    });
-    current.passed = ORDER.length;
-  });
-}
-
-function keepTyped(old, fresh, clinics) {
-  const left = [...old], single = old.length === 1 && fresh.length === 1;
-  const same = (a, b) => a.fields.some(field => field.value.trim() && !field.edited && field.identify && b.fields.some(one => one.id === field.id && one.value === field.value));
-  const differ = (a, b) => a.fields.some(field => field.value.trim() && !field.edited && field.identify && b.fields.some(one => one.id === field.id && one.value.trim() && one.value !== field.value));
-  const result = fresh.map(entry => {
-    const at = left.findIndex(one => single || (same(one, entry) && !differ(one, entry)));
-    if (at < 0) return entry;
-    const [before] = left.splice(at, 1);
-    const kept = before.moved && (before.clinic === null || clinics.some(({ key }) => key === before.clinic));
-    return {
-      ...entry, key: before.key, ...(kept ? { clinic: before.clinic, moved: true } : {}),
-      fields: entry.fields.map(field => before.fields.find(one => one.id === field.id && one.edited && one.value.trim()) || field),
-    };
-  });
-  const typed = left.filter(entry => entry.fields.some(field => field.edited && field.value.trim()));
-  return [...result.filter(entry => !typed.length || filled(entry) || !entry.fields.length), ...typed];
-}
+const again = name => act(name, { action: "again" });
+const start = name => act(name, { action: doc.errors[name] ? "again" : "start" });
 
 function handle(owner, event) {
   if (event.type === "sheets") {
@@ -961,14 +971,10 @@ function handle(owner, event) {
     }
     return;
   }
-  if (event.type === "finding") owner.finding = { ...owner.finding, index: event.index, owner: event.owner };
-  if (event.type === "fields") {
-    const known = (owner.fields[event.index] ||= {});
-    known[event.owner] = keepTyped(known[event.owner] || [], event.entries.map(({ fields, clinic }) => ({ key: ++keys, clinic: known.clinic?.[clinic]?.key ?? null, fields })), known.clinic || []);
-    owner.finding.done.push(`${event.index}${event.owner}`);
-    owner.drawn++;
-  }
-  if (event.type === "tokens") owner.tokens = [owner.tokens[0] + event.input, owner.tokens[1] + event.output];
+  if (event.type === "step") begins(owner, event.step);
+  if (event.type === "document") owner.finding = { index: event.index };
+  if (event.type === "finding") owner.finding = { index: owner.finding?.index || 0, owner: event.owner };
+  if (event.type === "tokens") owner.tokens = event.total;
   if (event.type === "documents") owner.documents = event.documents;
   if (event.type === "split_error" && doc === owner) problem(`Не вдалося поділити файл на документи. ${event.message}`);
   const page = owner.pages.find(p => p.n === event.page && p.part === event.part);
@@ -1146,7 +1152,7 @@ function save(content, name, type) {
 }
 const base = () => doc.name.replace(/\.[^.]+$/, "");
 
-$("stop").onclick = () => abort?.abort();
+$("stop").onclick = () => api(`/api/documents/${doc.id}/stop`, {}).catch(error => problem(error.message));
 $("back").onclick = () => turnTo(view.at - 1);
 $("forth").onclick = () => turnTo(view.at + 1);
 $("at").onchange = () => turnTo((parseInt($("at").value) || view.at + 1) - 1);
@@ -1171,7 +1177,52 @@ api("/api/fields").then(fields => {
   $("known").textContent = count ? `Крім тексту й таблиць система витягне всі поля, які створив адмін: ${count}.`
     : "Система ще не знає жодного поля, тому витягне лише текст і таблиці. Поля створює адмін.";
 }).catch(() => {});
-addEventListener("beforeunload", event => { if (doc && doc.passed < ORDER.length && doc.pages.some(p => p.blocks)) event.preventDefault(); });
+addEventListener("beforeunload", event => {
+  if (!saving.name && !saving.busy) return;
+  flush();
+  event.preventDefault();
+});
+
+const when = seconds => new Date(seconds * 1000).toLocaleString("uk", { day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" });
+async function showUnfinished() {
+  const found = await api("/api/documents").catch(() => []);
+  $("unfinished").hidden = !found.length;
+  $("unfinished").querySelector("ul").replaceChildren(...found.map(one => {
+    const item = el("li"), link = el("a", "", one.name), remove = el("button", "small", "Видалити");
+    link.href = "#" + one.id;
+    remove.setAttribute("aria-label", `Видалити: ${one.name}`);
+    remove.onclick = async () => {
+      if (!confirm(`Видалити «${one.name}» з роботи? Те, що вже збережено в базі пацієнтів, залишиться.`)) return;
+      await api(`/api/documents/${one.id}/delete`, {}).catch(error => problem(error.message));
+      showUnfinished();
+    };
+    item.append(link, el("span", "", `${one.step ? `${STEPS[one.step]}: ${STATUSES[one.status]}` : "Збережено в базі"}, ${when(one.touched)}`), remove);
+    return item;
+  }));
+}
+
+async function navigate() {
+  const id = location.hash.slice(1);
+  if (id && id === doc?.id) return;
+  if (!await flush()) return;
+  problem();
+  if (id) {
+    try {
+      await load(id);
+      return;
+    } catch (error) {
+      problem(error.message);
+      history.replaceState(null, "", "/");
+    }
+  }
+  leave();
+  doc = null;
+  document.querySelector("header").hidden = $("steps").hidden = true;
+  $("start").hidden = false;
+  showUnfinished();
+}
+addEventListener("hashchange", navigate);
+navigate();
 $("copy").onclick = async () => {
   try {
     await navigator.clipboard.writeText(plain());

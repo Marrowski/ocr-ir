@@ -29,6 +29,12 @@ class Refused(Exception):
     pass
 
 
+def problem(error: Exception) -> str:
+    if isinstance(error, psycopg.OperationalError):
+        return "Немає з'єднання з базою даних. Перевірте, чи запущено PostgreSQL і чи правильний DATABASE_URL у .env."
+    return f"Помилка бази даних: {error}"
+
+
 def url() -> str:
     return os.environ.get("DATABASE_URL", "").strip()
 
@@ -373,6 +379,24 @@ def result(db, mention: int) -> dict:
         "facts": shown["patient"],
         "candidates": candidates,
     }
+
+
+def refreshed(records: list[list[dict]]) -> list[list[dict]]:
+    with connect() as db:
+        def fresh(record: dict) -> dict:
+            try:
+                return {**record, **result(db, record["id"])}
+            except NotFound:
+                return record
+
+        return [[fresh(record) for record in found] for found in records]
+
+
+def option(owner: str, number: int) -> dict:
+    with connect() as db:
+        if not db.execute(f"SELECT 1 FROM {owner}s WHERE id = %s", (number,)).fetchone():
+            raise NotFound
+        return options(db, {number: Evidence()}, owner)[0]
 
 
 def choose(mention: int, patient: int | None) -> dict:

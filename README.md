@@ -15,6 +15,7 @@ cloud services.
 - **Matching** against the records already in PostgreSQL. Doubtful cases are decided by a person.
 - **Review at every step.** Everything can be corrected, and a document is stored in the database
   only after the last approval.
+- **Nothing is lost.** Unfinished documents survive a page reload and a restart of the application.
 - **Export** to `.txt` and `.json`.
 
 The user interface is in Ukrainian.
@@ -52,6 +53,9 @@ Every step has a status:
 
 **Approve** starts the next step. If you correct a step that was already approved, it waits for
 Approve again and the following steps go back to Pending.
+
+All five steps are one LangGraph graph. It stops at every review with `interrupt()` and continues
+from the same place after Approve. Its state is kept in PostgreSQL, one thread per document.
 
 ## Tech stack
 
@@ -118,6 +122,7 @@ Open http://localhost:8765.
 | `LLM_CA_CERT` | no | CA file, if the server uses HTTPS with its own certificate |
 | `DATABASE_URL` | for steps 2–5 | PostgreSQL connection string. Without it only text and tables are extracted |
 | `ADMIN_PASSWORD` | no | Password for changing fields. Without it the fields page is open |
+| `WORK_DIR` | no | Folder for uploaded files. Defaults to `work/` |
 
 `.env` holds secrets and is not part of the repository.
 
@@ -152,6 +157,8 @@ Without clinic fields, steps 2 and 4 pass by themselves and patients cannot be a
 PDF, PNG, JPG, WebP, TIFF, BMP and GIF are supported. Press «Почати» (Start) and review the result
 of every step. The text, table cells and extracted values can be edited in place.
 
+The start page lists the documents in progress, so you can return to any of them later.
+
 ### 3. Browse the patients
 
 http://localhost:8765/patients lists the patients with their clinics, documents and earlier values.
@@ -174,7 +181,9 @@ equal name is enough.
 | File | Purpose |
 |---|---|
 | `app.py` | Web server and API |
-| `pipeline.py` | LangGraph graphs, prompts and validation of the model's answers |
+| `pipeline.py` | Reading and extraction graphs, prompts and validation of the model's answers |
+| `workflow.py` | One LangGraph graph for all five steps, with a pause for every review |
+| `storage.py` | Uploaded files on disk |
 | `ruling.py` | Finds lines, cells and arrows in tables |
 | `matching.py` | Matching rules |
 | `db.py` | PostgreSQL access |
@@ -182,7 +191,7 @@ equal name is enough.
 | `static/` | Application pages |
 
 The database has no columns for particular fields. Every value is a row in `facts`, together with
-its field and the document it came from. The `mentions` table links a document to its clinics and
+its field and the document it came from. The state of the graph is kept in a separate schema, `workflow`. The `mentions` table links a document to its clinics and
 patients, and a patient to a clinic.
 
 ## JSON format
@@ -211,8 +220,10 @@ patients, and a patient to a clinic.
 ## Privacy and limitations
 
 - Document pages are sent only to the server in `LLM_BASE_URL`.
-- Uploaded files are kept only in the application's memory. The database keeps the text and the
-  extracted data.
+- An uploaded file is kept in `work/` and the state of its graph in the database. Both are deleted
+  an hour after the document is stored, or after 7 days without changes. The text and the extracted
+  data of stored documents stay in the database.
+- Without `DATABASE_URL` the state is kept only in memory and is lost on restart.
 - The application listens only on `127.0.0.1` and has no user accounts, so do not expose it to a
   network without a secured proxy.
 - A value that does not appear in the document's text is rejected, but the model can still misread

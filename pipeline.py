@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 import openai
 from langgraph.config import get_stream_writer
+from langgraph.runtime import get_runtime
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 from pydantic import BaseModel, BeforeValidator, Field, ValidationError, ValidationInfo, field_validator, model_validator
@@ -558,7 +559,7 @@ _ask.add_node(check)
 _ask.add_edge(START, "generate")
 _ask.add_edge("generate", "check")
 _ask.add_conditional_edges("check", after_check, ["generate", END])
-ask_graph = _ask.compile()
+ask_graph = _ask.compile(checkpointer=False)
 
 
 class ModelError(Exception):
@@ -626,11 +627,19 @@ Sheet = tuple[int, int]
 
 
 def merge(old: dict, new: dict) -> dict:
-    return {**(old or {}), **new}
+    return {key: value for key, value in {**(old or {}), **new}.items() if value is not None}
+
+
+@dataclass
+class Context:
+    render: Render
+
+
+async def rendered(page: int, box: Box) -> np.ndarray:
+    return await get_runtime(Context).context.render(page, box)
 
 
 class State(TypedDict, total=False):
-    render: Render
     pages: int
     sheets: Annotated[dict[int, list[Box]], merge]
     layouts: Annotated[dict[Sheet, PageLayout], merge]
@@ -639,7 +648,6 @@ class State(TypedDict, total=False):
 
 
 class Job(TypedDict, total=False):
-    render: Render
     page: int
     part: int
     box: Box
@@ -659,14 +667,14 @@ def inside(outer: Box, inner: Box, margin: float = 0) -> Box:
 
 def pages_to_search(state: State):
     todo = [page for page in range(1, state["pages"] + 1) if page not in state.get("sheets", {})]
-    return [Send("find_sheets", {"render": state["render"], "page": page}) for page in todo] or "sheets_found"
+    return [Send("find_sheets", {"page": page}) for page in todo] or "sheets_found"
 
 
 async def find_sheets(job: Job) -> State:
     page, emit = job["page"], get_stream_writer()
     emit({"type": "reading", "page": page, "part": 0})
     try:
-        found, tokens = await ask(PageSheets, FIND_SHEETS, await job["render"](page, WHOLE))
+        found, tokens = await ask(PageSheets, FIND_SHEETS, await rendered(page, WHOLE))
     except ModelError as error:
         emit({"type": "sheet_error", "page": page, "part": 0, "message": str(error)})
         return {}
@@ -681,7 +689,7 @@ def wait(state: State) -> State:
 
 def sheets_to_read(state: State):
     jobs = [
-        Send("read_sheet", {"render": state["render"], "page": page, "part": part, "box": box})
+        Send("read_sheet", {"page": page, "part": part, "box": box})
         for page, boxes in sorted(state.get("sheets", {}).items())
         for part, box in enumerate(boxes)
         if (page, part) not in state.get("layouts", {})
@@ -692,7 +700,7 @@ def sheets_to_read(state: State):
 async def read_sheet(job: Job) -> State:
     page, part, emit = job["page"], job["part"], get_stream_writer()
     emit({"type": "reading", "page": page, "part": part})
-    image = await job["render"](page, job["box"])
+    image = await rendered(page, job["box"])
     height, width = image.shape[:2]
     count = min(PAGE_BANDS, round(height * width / IMAGE_PIXELS))
     bands, views = [], ""
@@ -726,7 +734,7 @@ def tables_to_read(state: State):
             if block.type != "table" or (page, part, index) in state.get("tables", {}):
                 continue
             job: Job = {
-                "render": state["render"], "page": page, "part": part, "index": index, "block": block,
+                "page": page, "part": part, "index": index, "block": block,
                 "box": state["sheets"][page][part], "title": layout.title,
             }
             fits = block.box[3] - block.box[1] <= SMALL_TABLE
@@ -745,7 +753,7 @@ async def read_tables(job: Job) -> State:
     around = (min(b[0] for b in boxes), boxes[0][1], max(b[2] for b in boxes), boxes[-1][3])
     titles = ": " + "; ".join(f'{n}. {one["block"].title or "(no title)"}' for n, one in enumerate(group, 1)) if any(one["block"].title for one in group) else ""
     try:
-        image = await group[0]["render"](group[0]["page"], inside(group[0]["box"], around, CROP_MARGIN))
+        image = await rendered(group[0]["page"], inside(group[0]["box"], around, CROP_MARGIN))
         found, tokens = await ask(Tables, READ_TABLES.format(count=len(group), titles=titles), image, count=len(group))
     except ModelError:
         results = [await read_table(one) for one in group]
@@ -763,7 +771,7 @@ async def read_table(job: Job) -> State:
     where = {"page": page, "part": part, "index": index}
     title = f' titled "{block.title}"' if block.title else ""
     try:
-        image = await job["render"](page, inside(job["box"], block.box, CROP_MARGIN))
+        image = await rendered(page, inside(job["box"], block.box, CROP_MARGIN))
         lines = ruling.find(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
         if lines:
             grid, tokens = await read_ruled(image, lines, title, job["title"])
@@ -862,7 +870,7 @@ def sheet_start(layout: PageLayout) -> str:
     return "\n".join(lines)[:700]
 
 
-_graph = StateGraph(State)
+_graph = StateGraph(State, context_schema=Context)
 _graph.add_node(find_sheets)
 _graph.add_node("sheets_found", wait)
 _graph.add_node(read_sheet)
@@ -881,11 +889,15 @@ _graph.add_edge("split", END)
 graph = _graph.compile()
 
 
-def run(render: Render, pages: int, sheets: dict, layouts: dict, tables: dict):
-    if not SPLIT_FILES:
-        sheets = {page: [WHOLE] for page in range(1, pages + 1)}
-    state: State = {"render": render, "pages": pages, "sheets": sheets, "layouts": layouts, "tables": tables}
-    return graph.astream(state, {"max_concurrency": PARALLEL}, stream_mode="custom")
+def sheet_blocks(layout: PageLayout, tables: dict[tuple[int, int, int], Grid], page: int, part: int) -> list[dict]:
+    result = []
+    for index, block in enumerate(layout.blocks):
+        if block.type == "text":
+            result.append({"type": "text", "text": block.text.strip()})
+        else:
+            table = tables.get((page, part, index))
+            result.append({"type": "table", "title": block.title.strip(), **(table.model_dump() if table else {})})
+    return result
 
 
 def sheet_text(sheet: SheetText) -> str:
@@ -992,29 +1004,42 @@ class Extraction(TypedDict, total=False):
     fields: list[Wanted]
     step: Literal["clinic", "patient"]
     clinics: list[str]
+    found: Annotated[dict[str, list[dict]], merge]
 
 
-async def find_owner(state: Extraction, owner: str) -> None:
+def plain(fields: list[Wanted], found: Found) -> dict:
+    return {
+        "clinic": found.clinic,
+        "fields": [
+            {
+                "id": field.id, "name": field.name, "type": field.type, "identify": field.role == "identify", "multiple": field.multiple, "page": value.page,
+                "value": "\n".join(" ".join(one.split()) for one in value.value) if field.multiple else "; ".join(value.value),
+            }
+            for field, value in zip(fields, found.values)
+        ],
+    }
+
+
+async def find_owner(state: Extraction, owner: str) -> Extraction:
     write = get_stream_writer()
     fields = [field for field in state["fields"] if field.owner == owner]
     write({"type": "finding", "owner": owner})
     found, tokens = await find_fields(owner, state["title"], state["sheets"], fields, state["clinics"])
-    write({"type": "fields", "owner": owner, "fields": fields, "value": found, "tokens": tokens})
+    entries = [plain(fields, one) for one in found]
+    write({"type": "fields", "owner": owner, "entries": entries, "tokens": tokens})
+    return {"found": {owner: entries}}
 
 
 async def find_clinic(state: Extraction) -> Extraction:
-    await find_owner(state, "clinic")
-    return {}
+    return await find_owner(state, "clinic")
 
 
 async def find_patient(state: Extraction) -> Extraction:
-    await find_owner(state, "patient")
-    return {}
+    return await find_owner(state, "patient")
 
 
 async def find_document(state: Extraction) -> Extraction:
-    await find_owner(state, "document")
-    return {}
+    return await find_owner(state, "document")
 
 
 _extract = StateGraph(Extraction)
@@ -1025,9 +1050,4 @@ _extract.add_conditional_edges(START, lambda state: f"find_{state['step']}", ["f
 _extract.add_edge("find_clinic", END)
 _extract.add_edge("find_patient", "find_document")
 _extract.add_edge("find_document", END)
-extract_graph = _extract.compile()
-
-
-def extract(step: str, title: str, sheets: list[SheetText], fields: list[Wanted], clinics: list[str] = []):
-    state: Extraction = {"step": step, "title": title, "sheets": sheets, "fields": fields, "clinics": clinics}
-    return extract_graph.astream(state, stream_mode="custom")
+extract_graph = _extract.compile(checkpointer=False)

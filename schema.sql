@@ -1,3 +1,5 @@
+CREATE SCHEMA IF NOT EXISTS workflow;
+
 CREATE TABLE IF NOT EXISTS fields (
     id          integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     name        text NOT NULL,
