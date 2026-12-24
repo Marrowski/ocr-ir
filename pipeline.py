@@ -4,8 +4,10 @@ import json
 import os
 import re
 import ssl
-from collections.abc import Awaitable, Callable
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 from typing import Annotated, Literal, TypedDict
 
@@ -26,6 +28,7 @@ SPLIT_FILES = False
 MAX_TOKENS = 8_000
 MAX_ATTEMPTS = 3
 PARALLEL = 2
+THREADS = 1000
 SMALL_TABLE = 100
 SMALL_TABLES_AREA = 125_000
 PAGE_BANDS = 2
@@ -506,9 +509,9 @@ def no_duplicates(pairs: list[tuple]) -> dict:
     return result
 
 
-async def generate(state: Question) -> Question:
+def generate(state: Question) -> Question:
     text, finish, usage = "", None, None
-    stream = await client().chat.completions.create(
+    stream = client().chat.completions.create(
         model=model_name(),
         max_tokens=MAX_TOKENS,
         temperature=0,
@@ -517,7 +520,7 @@ async def generate(state: Question) -> Question:
         stream_options={"include_usage": True},
         messages=state["messages"],
     )
-    async for chunk in stream:
+    for chunk in stream:
         usage = chunk.usage or usage
         if chunk.choices:
             text += chunk.choices[0].delta.content or ""
@@ -566,7 +569,7 @@ class ModelError(Exception):
     pass
 
 
-async def ask(schema: type[BaseModel], prompt: str, *images: np.ndarray, **context):
+def ask(schema: type[BaseModel], prompt: str, *images: np.ndarray, **context):
     content: list[dict] = []
     for image in images:
         jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes()
@@ -574,7 +577,7 @@ async def ask(schema: type[BaseModel], prompt: str, *images: np.ndarray, **conte
         content.append({"type": "image_url", "image_url": {"url": url}})
     content.append({"type": "text", "text": prompt})
     try:
-        result = await ask_graph.ainvoke(
+        result = ask_graph.invoke(
             {"schema": schema, "context": context, "messages": [{"role": "user", "content": content}]}
         )
     except openai.AuthenticationError as error:
@@ -590,7 +593,7 @@ async def ask(schema: type[BaseModel], prompt: str, *images: np.ndarray, **conte
     return result["answer"], result["tokens"]
 
 
-_client: openai.AsyncOpenAI | None = None
+_client: openai.OpenAI | None = None
 
 
 def base_url() -> str:
@@ -601,28 +604,28 @@ def model_name() -> str:
     return os.environ.get("LLM_MODEL", "").strip() or "strata"
 
 
-def client() -> openai.AsyncOpenAI:
+def client() -> openai.OpenAI:
     global _client
     if _client is None:
         certificate = os.environ.get("LLM_CA_CERT", "").strip()
         verify = ssl.create_default_context(cafile=ROOT / certificate) if certificate else True
-        _client = openai.AsyncOpenAI(
+        _client = openai.OpenAI(
             base_url=base_url(),
             api_key=os.environ.get("LLM_API_KEY", "").strip() or "none",
-            http_client=openai.DefaultAsyncHttpxClient(verify=verify),
+            http_client=openai.DefaultHttpxClient(verify=verify),
         )
     return _client
 
 
-async def load() -> int | None:
+def load() -> int | None:
     try:
-        status = await client().with_options(timeout=5, max_retries=0).get("/status", cast_to=object)
+        status = client().with_options(timeout=5, max_retries=0).get("/status", cast_to=object)
         return status["activity"]["in_flight"]
     except (openai.OpenAIError, KeyError, TypeError):
         return None
 
 
-Render = Callable[[int, Box], Awaitable[np.ndarray]]
+Render = Callable[[int, Box], np.ndarray]
 Sheet = tuple[int, int]
 
 
@@ -635,8 +638,8 @@ class Context:
     render: Render
 
 
-async def rendered(page: int, box: Box) -> np.ndarray:
-    return await get_runtime(Context).context.render(page, box)
+def rendered(page: int, box: Box) -> np.ndarray:
+    return get_runtime(Context).context.render(page, box)
 
 
 class State(TypedDict, total=False):
@@ -670,11 +673,11 @@ def pages_to_search(state: State):
     return [Send("find_sheets", {"page": page}) for page in todo] or "sheets_found"
 
 
-async def find_sheets(job: Job) -> State:
+def find_sheets(job: Job) -> State:
     page, emit = job["page"], get_stream_writer()
     emit({"type": "reading", "page": page, "part": 0})
     try:
-        found, tokens = await ask(PageSheets, FIND_SHEETS, await rendered(page, WHOLE))
+        found, tokens = ask(PageSheets, FIND_SHEETS, rendered(page, WHOLE))
     except ModelError as error:
         emit({"type": "sheet_error", "page": page, "part": 0, "message": str(error)})
         return {}
@@ -697,10 +700,10 @@ def sheets_to_read(state: State):
     return jobs or "sheets_read"
 
 
-async def read_sheet(job: Job) -> State:
+def read_sheet(job: Job) -> State:
     page, part, emit = job["page"], job["part"], get_stream_writer()
     emit({"type": "reading", "page": page, "part": part})
-    image = await rendered(page, job["box"])
+    image = rendered(page, job["box"])
     height, width = image.shape[:2]
     count = min(PAGE_BANDS, round(height * width / IMAGE_PIXELS))
     bands, views = [], ""
@@ -713,7 +716,7 @@ async def read_sheet(job: Job) -> State:
             "read the text there, but write everything only once and give boxes relative to image 1. "
         )
     try:
-        layout, tokens = await ask(PageLayout, READ_PAGE.format(views=views), image, *bands)
+        layout, tokens = ask(PageLayout, READ_PAGE.format(views=views), image, *bands)
     except ModelError as error:
         emit({"type": "sheet_error", "page": page, "part": part, "message": str(error)})
         return {}
@@ -747,16 +750,16 @@ def tables_to_read(state: State):
     return [Send("read_tables", {"group": group}) if len(group) > 1 else Send("read_table", group[0]) for group in groups] or "split"
 
 
-async def read_tables(job: Job) -> State:
+def read_tables(job: Job) -> State:
     group, emit = job["group"], get_stream_writer()
     boxes = [one["block"].box for one in group]
     around = (min(b[0] for b in boxes), boxes[0][1], max(b[2] for b in boxes), boxes[-1][3])
     titles = ": " + "; ".join(f'{n}. {one["block"].title or "(no title)"}' for n, one in enumerate(group, 1)) if any(one["block"].title for one in group) else ""
     try:
-        image = await rendered(group[0]["page"], inside(group[0]["box"], around, CROP_MARGIN))
-        found, tokens = await ask(Tables, READ_TABLES.format(count=len(group), titles=titles), image, count=len(group))
+        image = rendered(group[0]["page"], inside(group[0]["box"], around, CROP_MARGIN))
+        found, tokens = ask(Tables, READ_TABLES.format(count=len(group), titles=titles), image, count=len(group))
     except ModelError:
-        results = [await read_table(one) for one in group]
+        results = [read_table(one) for one in group]
         return {"tables": {place: grid for result in results for place, grid in result.get("tables", {}).items()}}
     emit({"type": "tokens", "tokens": tokens})
     result = {}
@@ -766,17 +769,17 @@ async def read_tables(job: Job) -> State:
     return {"tables": result}
 
 
-async def read_table(job: Job) -> State:
+def read_table(job: Job) -> State:
     page, part, index, block, emit = job["page"], job["part"], job["index"], job["block"], get_stream_writer()
     where = {"page": page, "part": part, "index": index}
     title = f' titled "{block.title}"' if block.title else ""
     try:
-        image = await rendered(page, inside(job["box"], block.box, CROP_MARGIN))
+        image = rendered(page, inside(job["box"], block.box, CROP_MARGIN))
         lines = ruling.find(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
         if lines:
-            grid, tokens = await read_ruled(image, lines, title, job["title"])
+            grid, tokens = read_ruled(image, lines, title, job["title"])
         else:
-            table, tokens = await ask(Table, READ_TABLE.format(title=title), image)
+            table, tokens = ask(Table, READ_TABLE.format(title=title), image)
             grid = table.grid()
     except ModelError as error:
         emit({"type": "table_error", **where, "message": str(error)})
@@ -786,7 +789,7 @@ async def read_table(job: Job) -> State:
     return {"tables": {(page, part, index): grid}}
 
 
-async def read_ruled(image: np.ndarray, lines: ruling.Ruling, title: str, document: str) -> tuple[Grid, list[int]]:
+def read_ruled(image: np.ndarray, lines: ruling.Ruling, title: str, document: str) -> tuple[Grid, list[int]]:
     count = lines.shape[1]
     whole = {r for (r, c), span in lines.spans.items() if span == count}
     marks = {(r, c): mark for (r, c), mark in lines.marks.items() if r not in whole}
@@ -809,7 +812,7 @@ async def read_ruled(image: np.ndarray, lines: ruling.Ruling, title: str, docume
         if cells:
             listed = "\n".join(f"R{r}: " + ", ".join(f"C{c}" for c in sorted(columns)) for r, columns in cells.items())
             context = f"- Rows above, already read, show what the columns mean (they may contain mistakes):\n{show(known[:8])}\n" if known else ""
-            answer, tokens = await ask(StripCells, READ_STRIP.format(title=title, cells=listed, context=context, subject=subject), strip.image, cells=cells, words=words, read={})
+            answer, tokens = ask(StripCells, READ_STRIP.format(title=title, cells=listed, context=context, subject=subject), strip.image, cells=cells, words=words, read={})
             total = [a + b for a, b in zip(total, tokens)]
             for r, row in answer.rows.items():
                 for c, text in row.items():
@@ -825,7 +828,7 @@ async def read_ruled(image: np.ndarray, lines: ruling.Ruling, title: str, docume
     if not filled:
         return Grid(columns=[""] * count, rows=[]), total
     first = filled[:10]
-    answer, tokens = await ask(Header, FIND_HEADER.format(rows=show(first)), rows=[r + 1 for r in first])
+    answer, tokens = ask(Header, FIND_HEADER.format(rows=show(first)), rows=[r + 1 for r in first])
     total = [a + b for a, b in zip(total, tokens)]
     header = sorted({r - 1 for r in answer.header_rows})
     names = [[] for _ in range(count)]
@@ -839,7 +842,7 @@ async def read_ruled(image: np.ndarray, lines: ruling.Ruling, title: str, docume
     return Grid(columns=[" > ".join(name) for name in names], rows=rows), total
 
 
-async def split(state: State) -> State:
+def split(state: State) -> State:
     pages, sheets, layouts, emit = state["pages"], state.get("sheets", {}), state.get("layouts", {}), get_stream_writer()
     order = sorted(layouts)
     if len(sheets) < pages or len(order) < sum(map(len, sheets.values())):
@@ -853,7 +856,7 @@ async def split(state: State) -> State:
             for n, (page, part) in enumerate(order, 1)
         )
         try:
-            answer, tokens = await ask(Split, SPLIT.format(sheets=len(order), starts=starts), sheets=len(order))
+            answer, tokens = ask(Split, SPLIT.format(sheets=len(order), starts=starts), sheets=len(order))
         except ModelError as error:
             emit({"type": "split_error", "message": str(error)})
             return {}
@@ -870,13 +873,24 @@ def sheet_start(layout: PageLayout) -> str:
     return "\n".join(lines)[:700]
 
 
+_places = threading.Semaphore(PARALLEL)
+
+
+def in_turn(node: Callable[[Job], State]) -> Callable[[Job], State]:
+    @wraps(node)
+    def waiting(job: Job) -> State:
+        with _places:
+            return node(job)
+    return waiting
+
+
 _graph = StateGraph(State, context_schema=Context)
-_graph.add_node(find_sheets)
+_graph.add_node("find_sheets", in_turn(find_sheets))
 _graph.add_node("sheets_found", wait)
-_graph.add_node(read_sheet)
+_graph.add_node("read_sheet", in_turn(read_sheet))
 _graph.add_node("sheets_read", wait)
-_graph.add_node(read_table)
-_graph.add_node(read_tables)
+_graph.add_node("read_table", in_turn(read_table))
+_graph.add_node("read_tables", in_turn(read_tables))
 _graph.add_node(split)
 _graph.add_conditional_edges(START, pages_to_search, ["find_sheets", "sheets_found"])
 _graph.add_edge("find_sheets", "sheets_found")
@@ -961,7 +975,7 @@ def add(found: list[Found], new: list[Found], fields: list[Wanted]) -> None:
         same.clinic = one.clinic if same.clinic is None else same.clinic
 
 
-async def find_fields(owner: str, title: str, sheets: list[SheetText], fields: list[Wanted], clinics: list[str]) -> tuple[list[Found], list[int]]:
+def find_fields(owner: str, title: str, sheets: list[SheetText], fields: list[Wanted], clinics: list[str]) -> tuple[list[Found], list[int]]:
     empty, total = Found([FieldValue() for _ in fields]), [0, 0]
     if not fields:
         return [empty], total
@@ -982,7 +996,7 @@ async def find_fields(owner: str, title: str, sheets: list[SheetText], fields: l
     result = [empty] if owner == "document" else []
     for text in text_portions(sheets):
         question = DOCUMENT.format(title=title, text=text) + FIND_FIELDS.format(about=about, fields=listed, reply=reply)
-        answer, tokens = await ask(
+        answer, tokens = ask(
             schema, question, text=f"{title}\n{text}", wanted=fields, pages={sheet.page for sheet in sheets}, clinics=len(clinics) if choice else 0
         )
         total = [a + b for a, b in zip(total, tokens)]
@@ -1020,26 +1034,26 @@ def plain(fields: list[Wanted], found: Found) -> dict:
     }
 
 
-async def find_owner(state: Extraction, owner: str) -> Extraction:
+def find_owner(state: Extraction, owner: str) -> Extraction:
     write = get_stream_writer()
     fields = [field for field in state["fields"] if field.owner == owner]
     write({"type": "finding", "owner": owner})
-    found, tokens = await find_fields(owner, state["title"], state["sheets"], fields, state["clinics"])
+    found, tokens = find_fields(owner, state["title"], state["sheets"], fields, state["clinics"])
     entries = [plain(fields, one) for one in found]
     write({"type": "fields", "owner": owner, "entries": entries, "tokens": tokens})
     return {"found": {owner: entries}}
 
 
-async def find_clinic(state: Extraction) -> Extraction:
-    return await find_owner(state, "clinic")
+def find_clinic(state: Extraction) -> Extraction:
+    return find_owner(state, "clinic")
 
 
-async def find_patient(state: Extraction) -> Extraction:
-    return await find_owner(state, "patient")
+def find_patient(state: Extraction) -> Extraction:
+    return find_owner(state, "patient")
 
 
-async def find_document(state: Extraction) -> Extraction:
-    return await find_owner(state, "document")
+def find_document(state: Extraction) -> Extraction:
+    return find_owner(state, "document")
 
 
 _extract = StateGraph(Extraction)

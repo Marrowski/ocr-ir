@@ -298,7 +298,7 @@ function leave() {
 }
 
 function adopt(current, given) {
-  const { name, model, database, started, tokens, times, documents, passed, statuses, error, records } = given;
+  const { name, model, queued, started, tokens, times, documents, passed, statuses, error, records } = given;
   const now = ORDER[passed], same = current.pages.length === given.sheets.length && given.sheets.every(({ page, part }, i) => current.pages[i].n === page && current.pages[i].part === part);
   if (!same) current.pages = given.sheets.map(({ page, part }) => sheet(page, part, given.sheets.filter(one => one.page === page).length));
   given.sheets.forEach(({ blocks }, i) => {
@@ -308,7 +308,7 @@ function adopt(current, given) {
     if (page.state !== "error" || page.blocks) page.state = page.blocks ? "read" : "idle";
   });
   Object.assign(current, {
-    name, model, database, started, tokens, times, documents, passed, ready: statuses[now] === "review", errors: error ? { [now]: error } : {}, people: records,
+    name, model, queued, started, tokens, times, documents, passed, ready: statuses[now] === "review", errors: error ? { [now]: error } : {}, people: records,
     fields: documents.map((_, i) => ({ clinic: given.clinics[i] || [], patient: given.patients[i] || [], document: given.fields[i] || [] })),
     choices: { clinic: given.clinic_choices, patient: given.patient_choices },
   });
@@ -344,7 +344,7 @@ function describeFields(name, waiting) {
   const lost = owner === "patient" ? doc.documents.reduce((sum, _, index) => sum + (hasClinics(index) ? entriesOf(index, owner).filter(one => !one.clinic).length : 0), 0) : 0;
   const sum = !all.length ? "Адмін не створив таких полів" : (entries.length > 1 ? `${owner === "clinic" ? "Клінік" : "Пацієнтів"}: ${entries.length}. ` : "")
     + `Знайдено полів: ${all.filter(field => field.value.trim()).length} з ${all.length}` + (lost ? `. Без клініки: ${lost}` : "");
-  return { sum: reached(name) ? sum : doc.database ? waiting : "Потрібна база даних: впишіть DATABASE_URL у .env", start: ["Витягти поля", () => start(name)], again: ["Витягти знову", () => again(name)] };
+  return { sum: reached(name) ? sum : waiting, start: ["Витягти поля", () => start(name)], again: ["Витягти знову", () => again(name)] };
 }
 
 function describeMatch(name, waiting) {
@@ -362,10 +362,10 @@ const reached = name => ORDER.indexOf(name) < doc.passed || (ORDER.indexOf(name)
 
 function stepOf(name) {
   const { sum, start, again, blocked } = describe[name](), at = ORDER.indexOf(name);
-  if (abort && step === name) return { state: "work", sum: name === "read" ? sum.replace(". Прочитано не все", "") : "Працює…" };
+  if (abort && step === name) return { state: "work", sum: doc.queued ? "У черзі: документ чекає на вільний обробник" : name === "read" ? sum.replace(". Прочитано не все", "") : "Працює…" };
   const state = at < doc.passed ? "done" : reached(name) ? "review" : "pending";
   const buttons = state === "review" ? [["Approve", () => approve(name), true, blocked], again]
-    : state === "done" ? [again] : at === doc.passed && (at === 0 || doc.database) ? [[...start, true]] : [];
+    : state === "done" ? [again] : at === doc.passed ? [[...start, true]] : [];
   const failed = at === doc.passed && doc.errors[name];
   return { state: failed ? "error" : state, sum: failed || sum, buttons: abort ? [] : buttons };
 }
@@ -807,7 +807,8 @@ const answered = { at: 0, start: 0 };
 async function watchQueue(mine) {
   for (let second = 0; abort === mine; second++) {
     refreshSteps();
-    if (second % 3 === 0 && !(step in MATCHES)) {
+    if (doc.queued) $("queue").textContent = "";
+    else if (second % 3 === 0 && !(step in MATCHES)) {
       const response = await fetch("/api/queue").catch(() => null);
       const requests = response?.ok ? (await response.json()).requests : null;
       if (abort !== mine) break;
@@ -972,6 +973,11 @@ function handle(owner, event) {
     return;
   }
   if (event.type === "step") begins(owner, event.step);
+  if (event.type === "queued") owner.queued = true;
+  if (event.type === "started") {
+    owner.queued = false;
+    answered.start = Date.now();
+  }
   if (event.type === "document") owner.finding = { index: event.index };
   if (event.type === "finding") owner.finding = { index: owner.finding?.index || 0, owner: event.owner };
   if (event.type === "tokens") owner.tokens = event.total;

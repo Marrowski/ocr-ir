@@ -1,25 +1,59 @@
 name: ocr-ir
 
+x-app: &app
+  build: .
+  image: ocr-ir
+  env_file: .env
+  environment:
+    LLM_BASE_URL: ${DOCKER_LLM_BASE_URL:-http://host.docker.internal:8080/v1}
+    DATABASE_URL: postgresql://ocr_ir@db:5432/ocr_ir
+    PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    REDIS_URL: redis://redis:6379/0
+    HOST: 0.0.0.0
+    WORK_DIR: /data/work
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  volumes:
+    - files:/data
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+
 services:
   app:
-    build: .
-    image: ocr-ir
+    <<: *app
     ports:
       - "127.0.0.1:${APP_PORT:-8765}:8765"
-    env_file: .env
-    environment:
-      LLM_BASE_URL: ${DOCKER_LLM_BASE_URL:-http://host.docker.internal:8080/v1}
-      DATABASE_URL: postgresql://ocr_ir@db:5432/ocr_ir
-      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-      HOST: 0.0.0.0
-      WORK_DIR: /data/work
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+
+  worker:
+    <<: *app
+    command: celery -A tasks worker --loglevel=INFO --concurrency=${DOCUMENTS_AT_ONCE:-2}
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A tasks inspect ping -d celery@$$HOSTNAME --timeout 5"]
+      interval: 60s
+      timeout: 20s
+      start_period: 40s
+      start_interval: 3s
+
+  beat:
+    <<: *app
+    command: celery -A tasks beat --loglevel=INFO --schedule=/tmp/schedule --pidfile=
+    healthcheck:
+      disable: true
+
+  redis:
+    image: redis:8-alpine
+    command: redis-server --appendonly yes
     volumes:
-      - files:/data
-    depends_on:
-      db:
-        condition: service_healthy
+      - queue:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
     restart: unless-stopped
 
   db:
@@ -40,3 +74,4 @@ services:
 volumes:
   files:
   database:
+  queue:

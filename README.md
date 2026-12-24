@@ -16,6 +16,7 @@ cloud services.
 - **Review at every step.** Everything can be corrected, and a document is stored in the database
   only after the last approval.
 - **Nothing is lost.** Unfinished documents survive a page reload and a restart of the application.
+- **Queue.** Documents are processed in the background, two at a time by default; the rest wait.
 - **Export** to `.txt` and `.json`.
 
 The user interface is in Ukrainian.
@@ -57,14 +58,33 @@ Approve again and the following steps go back to Pending.
 All five steps are one LangGraph graph. It stops at every review with `interrupt()` and continues
 from the same place after Approve. Its state is kept in PostgreSQL, one thread per document.
 
+### Background processing
+
+```mermaid
+flowchart LR
+    P[Page] <--> A[app: FastAPI]
+    A -- task --> R[(Redis)]
+    R --> W[worker: Celery]
+    W -- events --> R
+    W <--> M[Model]
+    W <--> D[(PostgreSQL)]
+```
+
+- Every start or Approve puts a Celery task into the queue in Redis. The worker runs the graph up to
+  the next review and sends its progress back through Redis.
+- The pipeline code is synchronous. A worker process handles one document at a time and reads up to
+  two of its pages in parallel threads.
+- Stop ends the process that works on the document. The pages read so far are kept.
+- If the worker dies, the document continues by itself within about a minute, at most three times.
+
 ## Tech stack
 
-Python, FastAPI, LangGraph, Pydantic, OpenCV, pypdfium2, PostgreSQL, and plain HTML and JavaScript
+Python, FastAPI, Celery, Redis, LangGraph, Pydantic, OpenCV, pypdfium2, PostgreSQL, and plain HTML and JavaScript
 without a framework. The model is connected through an OpenAI-compatible API.
 
 ## Run with Docker
 
-Docker runs the application and PostgreSQL. The model stays on its own server.
+Docker runs the application, the Celery worker and scheduler, Redis and PostgreSQL. The model stays on its own server.
 
 1. Copy `.env.example` to `.env` and fill in `LLM_API_KEY`, `LLM_MODEL` and `POSTGRES_PASSWORD`.
 2. Start everything:
@@ -79,23 +99,26 @@ docker compose up -d --build
 |---|---|
 | Stop, the data stays | `docker compose down` |
 | Apply changes in the code or `.env` | `docker compose up -d --build` |
-| Logs | `docker compose logs -f app` |
+| Logs | `docker compose logs -f app worker` |
 | Back up the database | `docker compose exec db pg_dump -U ocr_ir -Fc -f /tmp/ocr_ir.dump ocr_ir`, then `docker compose cp db:/tmp/ocr_ir.dump .` |
 
 - By default the container looks for the model on port 8080 of the host, for example behind an SSH
-  tunnel. For another address set `DOCKER_LLM_BASE_URL` in `.env`. `LLM_BASE_URL` and `DATABASE_URL`
-  are used only without Docker.
+  tunnel. For another address set `DOCKER_LLM_BASE_URL` in `.env`. `LLM_BASE_URL`, `DATABASE_URL`
+  and `REDIS_URL` are used only without Docker.
 - On Linux an SSH tunnel must also listen on the Docker network, not only on `127.0.0.1`.
-- The data lives in the volumes `ocr-ir_database` and `ocr-ir_files`. `docker compose down -v`
+- The data lives in the volumes `ocr-ir_database`, `ocr-ir_files` and `ocr-ir_queue`. `docker compose down -v`
   deletes them.
 - `POSTGRES_PASSWORD` is applied only when the database is created for the first time.
 
 ## Installation without Docker
 
+On Linux and macOS only: Celery cannot stop a running task on Windows, so use Docker there.
+
 Requirements:
 
 - Python 3.13
 - PostgreSQL (developed with version 18)
+- Redis (developed with version 8)
 - a server with an OpenAI-compatible API and a model that can read images
 
 ```bash
@@ -103,15 +126,6 @@ git clone git@github.com:Marrowski/ocr-ir.git
 cd ocr-ir
 python -m venv .venv
 ```
-
-Windows:
-
-```powershell
-.venv\Scripts\python -m pip install -r requirements.txt
-copy .env.example .env
-```
-
-Linux or macOS:
 
 ```bash
 .venv/bin/python -m pip install -r requirements.txt
@@ -124,18 +138,13 @@ Create an empty database:
 createdb -U postgres ocr_ir
 ```
 
-Fill in `.env` and start the application. It creates the tables itself.
-
-Windows:
-
-```powershell
-.venv\Scripts\python app.py
-```
-
-Linux or macOS:
+Fill in `.env` and start the three parts, each in its own terminal. The tables are created
+automatically.
 
 ```bash
 .venv/bin/python app.py
+.venv/bin/celery -A tasks worker --concurrency=2
+.venv/bin/celery -A tasks beat
 ```
 
 Open http://localhost:8765.
@@ -148,12 +157,14 @@ Open http://localhost:8765.
 | `LLM_MODEL` | no | Name of the model on the server. Defaults to `strata` |
 | `LLM_API_KEY` | if the server needs one | Access key |
 | `LLM_CA_CERT` | no | CA file, if the server uses HTTPS with its own certificate |
-| `DATABASE_URL` | for steps 2–5 | PostgreSQL connection string. Without it only text and tables are extracted |
+| `DATABASE_URL` | yes | PostgreSQL connection string. Docker sets it itself |
+| `REDIS_URL` | no | Redis with the queue. Defaults to `redis://127.0.0.1:6379/0` |
 | `ADMIN_PASSWORD` | no | Password for changing fields. Without it the fields page is open |
 | `WORK_DIR` | no | Folder for uploaded files. Defaults to `work/` |
 | `HOST` | no | Address the server listens on. Defaults to `127.0.0.1` |
 | `POSTGRES_PASSWORD` | with Docker | Password of the database in Docker |
 | `DOCKER_LLM_BASE_URL` | no | API address as seen from the container. Defaults to `http://host.docker.internal:8080/v1` |
+| `DOCUMENTS_AT_ONCE` | no | How many documents are processed at the same time with Docker. Defaults to `2` |
 | `APP_PORT` | no | Port of the application with Docker. Defaults to `8765` |
 
 `.env` holds secrets and is not part of the repository.
@@ -215,13 +226,16 @@ equal name is enough.
 | `app.py` | Web server and API |
 | `pipeline.py` | Reading and extraction graphs, prompts and validation of the model's answers |
 | `workflow.py` | One LangGraph graph for all five steps, with a pause for every review |
+| `tasks.py` | Celery application: tasks and schedule |
+| `jobs.py` | Running a document: queue state, progress events, stop and recovery |
+| `engine.py` | Database connections and the stored state of the graph |
 | `storage.py` | Uploaded files on disk |
 | `ruling.py` | Finds lines, cells and arrows in tables |
 | `matching.py` | Matching rules |
 | `db.py` | PostgreSQL access |
 | `schema.sql` | Database tables, applied at every start |
 | `static/` | Application pages |
-| `Dockerfile`, `compose.yaml` | Application image and its start together with PostgreSQL |
+| `Dockerfile`, `compose.yaml` | Application image and its start together with the worker, Redis and PostgreSQL |
 
 The database has no columns for particular fields. Every value is a row in `facts`, together with
 its field and the document it came from. The state of the graph is kept in a separate schema, `workflow`. The `mentions` table links a document to its clinics and
@@ -256,7 +270,7 @@ patients, and a patient to a clinic.
 - An uploaded file is kept in `work/` and the state of its graph in the database. Both are deleted
   an hour after the document is stored, or after 7 days without changes. The text and the extracted
   data of stored documents stay in the database.
-- Without `DATABASE_URL` the state is kept only in memory and is lost on restart.
+- Progress events with the recognized text stay in Redis for 10 minutes after a step ends.
 - The application is reachable only from the same computer, also with Docker, and has no user accounts, so do not expose it to a
   network without a secured proxy.
 - A value that does not appear in the document's text is rejected, but the model can still misread

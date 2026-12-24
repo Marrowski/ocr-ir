@@ -1,15 +1,11 @@
-import asyncio
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import contextmanager
-from dataclasses import dataclass
+from collections.abc import Iterator
 from typing import Annotated, Any
 
 import psycopg
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
-from langgraph.runtime import get_runtime
 from langgraph.types import Command, interrupt
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
@@ -24,11 +20,6 @@ NOTHING_FOUND = "Прочитано не всі сторінки. Прочита
 
 class Refused(Exception):
     pass
-
-
-@dataclass
-class Services(pipeline.Context):
-    database: bool = True
 
 
 class State(pipeline.State, total=False):
@@ -160,16 +151,16 @@ def collect(state: State) -> State:
     return {"text": text, "errors": {"read": None if state.get("documents") else NOTHING_FOUND}}
 
 
-async def extracted(state: State, step: str, owners: dict[str, str]) -> State:
+def extracted(state: State, step: str, owners: dict[str, str]) -> State:
     write, results = get_stream_writer(), {key: [] for key in owners.values()}
     write({"type": "step", "step": step})
     try:
-        wanted = await asyncio.to_thread(db.wanted)
+        wanted = db.wanted()
         known = {field.id: field for field in wanted}
         for index, document in enumerate(documents_of(state)):
             write({"type": "document", "index": index})
             clinics = state["clinics"][index] if step == "patient" else []
-            answer = await pipeline.extract_graph.ainvoke({
+            answer = pipeline.extract_graph.invoke({
                 "step": step, "title": document["title"], "fields": wanted, "clinics": [clinic_name(clinic, known) for clinic in clinics],
                 "sheets": [pipeline.SheetText.model_validate(sheet) for sheet in document["sheets"]],
             })
@@ -188,20 +179,20 @@ async def extracted(state: State, step: str, owners: dict[str, str]) -> State:
     return {**results, "errors": {step: None}}
 
 
-async def extract_clinic(state: State) -> State:
-    return await extracted(state, "clinic", {"clinic": "clinics"})
+def extract_clinic(state: State) -> State:
+    return extracted(state, "clinic", {"clinic": "clinics"})
 
 
-async def extract_patient(state: State) -> State:
-    return await extracted(state, "patient", {"patient": "patients", "document": "fields"})
+def extract_patient(state: State) -> State:
+    return extracted(state, "patient", {"patient": "patients", "document": "fields"})
 
 
-async def matched(state: State, step: str) -> State:
+def matched(state: State, step: str) -> State:
     owner = MATCHES[step]
     get_stream_writer()({"type": "step", "step": step})
     try:
         choices = [
-            await asyncio.to_thread(db.propose, owner, state["hash"], document.first, document.last, [facts(entry) for entry in entries])
+            db.propose(owner, state["hash"], document.first, document.last, [facts(entry) for entry in entries])
             for document, entries in zip(state["documents"], state[f"{owner}s"])
         ]
     except psycopg.Error as error:
@@ -211,12 +202,12 @@ async def matched(state: State, step: str) -> State:
     return {f"{owner}_choices": choices, "errors": {step: None}}
 
 
-async def match_clinic(state: State) -> State:
-    return await matched(state, "clinic_match")
+def match_clinic(state: State) -> State:
+    return matched(state, "clinic_match")
 
 
-async def match_patient(state: State) -> State:
-    return await matched(state, "patient_match")
+def match_patient(state: State) -> State:
+    return matched(state, "patient_match")
 
 
 def stored(state: State) -> list[list[dict]]:
@@ -240,10 +231,10 @@ def stored(state: State) -> list[list[dict]]:
     return result
 
 
-async def save(state: State) -> State:
+def save(state: State) -> State:
     get_stream_writer()({"type": "step", "step": "patient_match"})
     try:
-        records = await asyncio.to_thread(stored, state)
+        records = stored(state)
     except (psycopg.Error, db.Refused) as error:
         return {"errors": {"patient_match": failure(error)}, "go": "review_patient_match"}
     return {"records": records, "passed": len(STEPS), "errors": {"patient_match": None}, "go": END}
@@ -265,8 +256,7 @@ def review(step: str):
         update = {} if nothing_to_review(state, step) else interrupt({"step": step, "error": state.get("errors", {}).get(step)})["update"]
         if step == "patient_match":
             return {**update, "go": AFTER[step]}
-        stops = step == "read" and not get_runtime(Services).context.database
-        return {**update, "passed": STEPS.index(step) + 1, "go": END if stops else AFTER[step]}
+        return {**update, "passed": STEPS.index(step) + 1, "go": AFTER[step]}
 
     return node
 
@@ -276,7 +266,7 @@ def route(state: State) -> State:
 
 
 def build() -> StateGraph:
-    builder = StateGraph(State, context_schema=Services)
+    builder = StateGraph(State, context_schema=pipeline.Context)
     builder.add_node("route", route)
     builder.add_node("read", pipeline.graph)
     builder.add_node(collect)
@@ -304,73 +294,62 @@ def serializer() -> JsonPlusSerializer:
 class Workflow:
     def __init__(self, checkpointer):
         self.graph = build().compile(checkpointer=checkpointer)
-        self.busy: set[str] = set()
 
-    async def begin(self, thread: str, name: str, file_hash: str, pages: int, services: Services) -> AsyncIterator[dict]:
-        with self.claimed(thread):
-            if (await self.snapshot(thread)).values:
-                raise Refused("Цей документ уже в роботі.")
-            sheets = {} if pipeline.SPLIT_FILES else {page: [pipeline.WHOLE] for page in range(1, pages + 1)}
-            state = {"name": name, "hash": file_hash, "pages": pages, "sheets": sheets, "passed": 0, "go": "read"}
-            async for event in self.run(thread, state, services):
-                yield event
+    def begin(self, thread: str, name: str, file_hash: str, pages: int, context: pipeline.Context) -> Iterator[dict]:
+        if self.snapshot(thread).values:
+            raise Refused("Цей документ уже в роботі.")
+        sheets = {} if pipeline.SPLIT_FILES else {page: [pipeline.WHOLE] for page in range(1, pages + 1)}
+        state = {"name": name, "hash": file_hash, "pages": pages, "sheets": sheets, "passed": 0, "go": "read"}
+        yield from self.run(thread, state, context)
 
-    async def approve(self, thread: str, step: str, services: Services, **values) -> AsyncIterator[dict]:
-        with self.claimed(thread):
-            state = await self.reviewed(thread, step)
-            if step != "read" and state.get("errors", {}).get(step) or not state.get("documents"):
-                raise Refused("Цей крок завершився помилкою. Повторіть його.")
-            update = await self.checked(state, step, values)
-            choices = update.get(f"{MATCHES.get(step)}_choices", state.get(f"{MATCHES.get(step)}_choices", []))
-            if any(one["choice"] is None for found in choices for one in found):
-                raise Refused("Виберіть клініку." if step == "clinic_match" else "Виберіть пацієнта.")
-            async for event in self.run(thread, Command(resume={"update": update}), services):
-                yield event
+    def approve(self, thread: str, step: str, context: pipeline.Context, **values) -> Iterator[dict]:
+        state = self.reviewed(thread, step)
+        if step != "read" and state.get("errors", {}).get(step) or not state.get("documents"):
+            raise Refused("Цей крок завершився помилкою. Повторіть його.")
+        update = self.checked(state, step, values)
+        choices = update.get(f"{MATCHES.get(step)}_choices", state.get(f"{MATCHES.get(step)}_choices", []))
+        if any(one["choice"] is None for found in choices for one in found):
+            raise Refused("Виберіть клініку." if step == "clinic_match" else "Виберіть пацієнта.")
+        yield from self.run(thread, Command(resume={"update": update}), context)
 
-    async def correct(self, thread: str, step: str, services: Services, **values) -> AsyncIterator[dict]:
-        with self.claimed(thread):
-            state = await self.reached(thread, step)
-            update = await self.checked(state, step, values)
-            async for event in self.move(thread, step, f"review_{step}", update, services):
-                yield event
+    def correct(self, thread: str, step: str, context: pipeline.Context, **values) -> Iterator[dict]:
+        state = self.reached(thread, step)
+        update = self.checked(state, step, values)
+        yield from self.move(thread, step, f"review_{step}", update, context)
 
-    async def again(self, thread: str, step: str, services: Services, redo: list[int] = [], **values) -> AsyncIterator[dict]:
-        with self.claimed(thread):
-            state = await self.reached(thread, step, ready=False)
-            update = await self.checked(state, step, values)
-            if step == "read":
-                update["documents"] = []
-                layouts, tables = await self.gathered(thread)
-                for key, known in (("layouts", layouts), ("tables", tables), ("text", {**state.get("text", {}), **update.get("text", {})})):
-                    update[key] = {place: None if place[0] in redo else value for place, value in known.items()}
-                if pipeline.SPLIT_FILES:
-                    update["sheets"] = {page: None for page in redo}
-            async for event in self.move(thread, step, WORK[step], update, services):
-                yield event
+    def again(self, thread: str, step: str, context: pipeline.Context, redo: list[int] = [], **values) -> Iterator[dict]:
+        state = self.reached(thread, step, ready=False)
+        update = self.checked(state, step, values)
+        if step == "read":
+            update["documents"] = []
+            layouts, tables = self.gathered(thread)
+            for key, known in (("layouts", layouts), ("tables", tables), ("text", {**state.get("text", {}), **update.get("text", {})})):
+                update[key] = {place: None if place[0] in redo else value for place, value in known.items()}
+            if pipeline.SPLIT_FILES:
+                update["sheets"] = {page: None for page in redo}
+        yield from self.move(thread, step, WORK[step], update, context)
 
-    async def proceed(self, thread: str, services: Services) -> AsyncIterator[dict]:
-        with self.claimed(thread):
-            snapshot = await self.known(thread)
-            passed = snapshot.values["passed"]
-            if snapshot.next or passed == len(STEPS):
-                events = self.run(thread, None, services)
-            else:
-                events = self.move(thread, STEPS[passed], WORK[STEPS[passed]], {}, services)
-            async for event in events:
-                yield event
+    def proceed(self, thread: str, context: pipeline.Context) -> Iterator[dict]:
+        snapshot = self.known(thread)
+        passed = snapshot.values["passed"]
+        if snapshot.next or passed == len(STEPS):
+            events = self.run(thread, None, context)
+        else:
+            events = self.move(thread, STEPS[passed], WORK[STEPS[passed]], {}, context)
+        yield from events
 
-    async def view(self, thread: str) -> dict[str, Any]:
-        snapshot = await self.known(thread)
+    def view(self, thread: str, working: bool = False) -> dict[str, Any]:
+        snapshot = self.known(thread)
         state = snapshot.values
         passed, errors = state["passed"], state.get("errors", {})
         current = STEPS[passed] if passed < len(STEPS) else None
         reviewing = snapshot.next == (f"review_{current}",)
         statuses = {step: "done" if n < passed else "pending" for n, step in enumerate(STEPS)}
-        if current and (thread in self.busy or reviewing):
-            statuses[current] = "work" if thread in self.busy else "error" if errors.get(current) else "review"
+        if current and (working or reviewing):
+            statuses[current] = "work" if working else "error" if errors.get(current) else "review"
         text = state.get("text", {})
         if not text or not state.get("documents"):
-            layouts, tables = await self.gathered(thread)
+            layouts, tables = self.gathered(thread)
             text = {place: joined(text.get(place), pipeline.sheet_blocks(layout, tables, *place)) for place, layout in layouts.items()}
         return {
             "name": state["name"], "pages": state["pages"], "passed": passed, "statuses": statuses, "error": errors.get(current) if reviewing else None,
@@ -379,8 +358,8 @@ class Workflow:
             **{key: state.get(key, []) for key in ("clinics", "patients", "fields", "clinic_choices", "patient_choices", "records")},
         }
 
-    async def gathered(self, thread: str) -> tuple[dict, dict]:
-        snapshot = await self.graph.aget_state(self.config(thread), subgraphs=True)
+    def gathered(self, thread: str) -> tuple[dict, dict]:
+        snapshot = self.graph.get_state(self.config(thread), subgraphs=True)
         layouts, tables = dict(snapshot.values.get("layouts", {})), dict(snapshot.values.get("tables", {}))
         for task in snapshot.tasks:
             if task.name != "read" or not hasattr(task.state, "values"):
@@ -390,66 +369,54 @@ class Workflow:
                 tables.update(found.get("tables", {}))
         return layouts, tables
 
-    async def boxes(self, thread: str) -> dict[int, list[pipeline.Box]]:
-        return (await self.snapshot(thread)).values.get("sheets", {})
+    def boxes(self, thread: str) -> dict[int, list[pipeline.Box]]:
+        return self.snapshot(thread).values.get("sheets", {})
 
-    async def tidy(self, thread: str) -> None:
-        if thread not in self.busy:
-            try:
-                await self.graph.checkpointer.aprune([thread])
-            except (NotImplementedError, psycopg.Error):
-                pass
+    def tidy(self, thread: str) -> None:
+        try:
+            self.graph.checkpointer.prune([thread])
+        except (NotImplementedError, psycopg.Error):
+            pass
 
-    async def forget(self, thread: str) -> None:
-        await self.graph.checkpointer.adelete_thread(thread)
+    def forget(self, thread: str) -> None:
+        self.graph.checkpointer.delete_thread(thread)
 
     @staticmethod
     def config(thread: str) -> dict:
-        return {"configurable": {"thread_id": thread}, "max_concurrency": pipeline.PARALLEL}
+        return {"configurable": {"thread_id": thread}, "max_concurrency": pipeline.THREADS}
 
-    async def snapshot(self, thread: str):
-        return await self.graph.aget_state(self.config(thread))
+    def snapshot(self, thread: str):
+        return self.graph.get_state(self.config(thread))
 
-    async def known(self, thread: str):
-        snapshot = await self.snapshot(thread)
+    def known(self, thread: str):
+        snapshot = self.snapshot(thread)
         if not snapshot.values:
             raise db.NotFound
         return snapshot
 
-    async def reviewed(self, thread: str, step: str) -> dict:
-        snapshot = await self.known(thread)
+    def reviewed(self, thread: str, step: str) -> dict:
+        snapshot = self.known(thread)
         if snapshot.next != (f"review_{step}",):
             raise Refused("Цей крок зараз не чекає на перевірку.")
         return snapshot.values
 
-    async def reached(self, thread: str, step: str, ready: bool = True) -> dict:
-        snapshot = await self.known(thread)
+    def reached(self, thread: str, step: str, ready: bool = True) -> dict:
+        snapshot = self.known(thread)
         at, passed = STEPS.index(step), snapshot.values["passed"]
         if at > passed or (ready and at == passed and snapshot.next != (f"review_{step}",)):
             raise Refused("До цього кроку черга ще не дійшла.")
         return snapshot.values
 
-    async def move(self, thread: str, step: str, target: str, update: dict, services: Services) -> AsyncIterator[dict]:
+    def move(self, thread: str, step: str, target: str, update: dict, context: pipeline.Context) -> Iterator[dict]:
         update = {**update, "passed": STEPS.index(step), "go": target, "errors": {one: None for one in STEPS[STEPS.index(step):]}}
-        await self.graph.aupdate_state(self.config(thread), update, as_node="route")
-        async for event in self.run(thread, None, services):
+        self.graph.update_state(self.config(thread), update, as_node="route")
+        yield from self.run(thread, None, context)
+
+    def run(self, thread: str, given, context: pipeline.Context) -> Iterator[dict]:
+        for _, event in self.graph.stream(given, self.config(thread), context=context, stream_mode="custom", subgraphs=True):
             yield event
 
-    async def run(self, thread: str, given, services: Services) -> AsyncIterator[dict]:
-        async for _, event in self.graph.astream(given, self.config(thread), context=services, stream_mode="custom", subgraphs=True):
-            yield event
-
-    @contextmanager
-    def claimed(self, thread: str):
-        if thread in self.busy:
-            raise Refused("Документ ще опрацьовується.")
-        self.busy.add(thread)
-        try:
-            yield
-        finally:
-            self.busy.discard(thread)
-
-    async def checked(self, state: dict, step: str, values: dict) -> dict:
+    def checked(self, state: dict, step: str, values: dict) -> dict:
         allowed = {"read": {"sheets"}, "clinic": {"clinics"}, "patient": {"patients", "fields"}, "clinic_match": {"choices"}, "patient_match": {"choices"}}[step]
         if set(values) - allowed:
             raise Refused("Ці дані належать до іншого кроку.")
@@ -457,7 +424,7 @@ class Workflow:
             if step == "read":
                 return self.checked_text(state, values)
             if step in MATCHES:
-                return await self.checked_choices(state, MATCHES[step], values)
+                return self.checked_choices(state, MATCHES[step], values)
             return self.checked_entries(state, values)
         except ValidationError as error:
             raise Refused(f"Некоректні дані: {error.errors()[0]['msg']}") from error
@@ -487,7 +454,7 @@ class Workflow:
         return update
 
     @staticmethod
-    async def checked_choices(state: dict, owner: str, values: dict) -> dict:
+    def checked_choices(state: dict, owner: str, values: dict) -> dict:
         if "choices" not in values:
             return {}
         given, proposed = Choices.validate_python(values["choices"]), state.get(f"{owner}_choices", [])
@@ -500,7 +467,7 @@ class Workflow:
                 options = one["options"]
                 if isinstance(choice, int) and choice not in [option["id"] for option in options]:
                     try:
-                        options = [*options, await asyncio.to_thread(db.option, owner, choice)]
+                        options = [*options, db.option(owner, choice)]
                     except db.NotFound as error:
                         raise Refused("Вибраного запису вже немає в базі.") from error
                 result[-1].append({**one, "options": options, "choice": choice})
