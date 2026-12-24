@@ -104,7 +104,7 @@ async def lifespan(_):
     await engine.close()
 
 
-app = FastAPI(title="OCR IR", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="OCR IR", version="1.1.0", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 
