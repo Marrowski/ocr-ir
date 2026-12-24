@@ -4,7 +4,7 @@ A web application that turns scanned medical documents into text, tables and pat
 The pages are read only by your own multimodal LLM: no Tesseract, no PDF text layer and no
 cloud services.
 
-**Version 1.1.0**
+**Version 1.2.0**
 
 ## Features
 
