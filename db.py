@@ -1,4 +1,5 @@
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -8,6 +9,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 import matching
+from core import NotFound, Refused
 from matching import Evidence, Field, Values
 
 ROOT = Path(__file__).parent
@@ -16,17 +18,15 @@ DATE = (
     "AND g.owner = 'document' AND g.role = 'newest' AND g.type = 'date' AND n.key BETWEEN '1900-01-01' AND to_char(now(), 'YYYY-MM-DD'))"
 )
 NEWEST = "date DESC NULLS LAST, d.created_at DESC, d.id DESC"
+SPECIMENS = ("oocyte", "embryo", "sperm", "fetus")
 Fact = tuple[int, str, int | None]
 Choice = int | Literal["new", "none"]
-WHO = {"clinic": "клініка", "patient": "пацієнт"}
 
 
-class NotFound(Exception):
-    pass
-
-
-class Refused(Exception):
-    pass
+class Outdated(Exception):
+    def __init__(self, owner: str):
+        super().__init__(owner)
+        self.owner = owner
 
 
 def problem(error: Exception) -> str:
@@ -47,6 +47,8 @@ def prepare() -> None:
     with connect() as db:
         lock(db)
         db.execute((ROOT / "schema.sql").read_text(encoding="utf-8"))
+        if db.execute("SELECT 1 FROM mentions WHERE owner = 'specimen' AND specimen_id IS NULL LIMIT 1").fetchone():
+            join_specimens(db)
 
 
 def lock(db) -> None:
@@ -90,6 +92,8 @@ def save_field(number: int | None, **data) -> None:
             rows = db.execute("SELECT id, value FROM facts WHERE field_id = %s", (number,)).fetchall()
             with db.cursor() as cursor:
                 cursor.executemany("UPDATE facts SET key = %s WHERE id = %s", [(matching.key(field, row["value"]), row["id"]) for row in rows])
+            if "specimen" in (field.owner, data["owner"]):
+                join_specimens(db)
     except psycopg.errors.UniqueViolation as error:
         raise Refused(f"Поле «{data['name']}» тут уже є.") from error
 
@@ -99,6 +103,7 @@ def delete_field(number: int) -> None:
         lock(db)
         if not db.execute("DELETE FROM fields WHERE id = %s", (number,)).rowcount:
             raise NotFound
+        join_specimens(db)
 
 
 def values_of(db, owner: str, ids: list[int]) -> dict[int, Values]:
@@ -186,13 +191,120 @@ def new_row(db, table: str) -> int:
 
 
 def drop_unused(db) -> None:
-    for owner in ("patient", "clinic"):
+    for owner in ("patient", "clinic", "specimen"):
         db.execute(f"DELETE FROM {owner}s o WHERE NOT EXISTS (SELECT FROM mentions m WHERE m.{owner}_id = o.id)")
 
 
-def keep_only(file_hash: str, ranges: list[tuple[int, int]]) -> None:
+def join_specimens(db, patients: list[int] | None = None) -> None:
+    known = {field.id: field for field in load_fields(db, "specimen")}
+    rows = db.execute(
+        "SELECT m.id, m.document_id, m.kind, m.specimen_id, p.patient_id, array(SELECT f.field_id || ' ' || f.value FROM facts f WHERE f.mention_id = m.id) AS facts "
+        "FROM mentions m LEFT JOIN mentions p ON p.id = m.parent_id "
+        "WHERE m.owner = 'specimen' AND (%s::integer[] IS NULL OR p.patient_id = ANY(%s) OR m.specimen_id IS NULL) ORDER BY m.id",
+        (patients, patients),
+    ).fetchall()
+    groups: dict[tuple, list[dict]] = {}
+    for row in rows:
+        facts = [fact.split(" ", 1) for fact in row["facts"]]
+        data = frozenset((int(number), matching.exact(known[int(number)], value)) for number, value in facts if int(number) in known)
+        if row["patient_id"] is None or not data:
+            groups[(row["id"],)] = [row]
+            continue
+        place, repeat = (row["patient_id"], row["kind"], data), 0
+        while any(one["document_id"] == row["document_id"] for one in groups.get((*place, repeat), [])):
+            repeat += 1
+        groups.setdefault((*place, repeat), []).append(row)
+    taken: set[int] = set()
+    for group in groups.values():
+        number = next((row["specimen_id"] for row in group if row["specimen_id"] and row["specimen_id"] not in taken), None) or new_row(db, "specimens")
+        taken.add(number)
+        changed = [row["id"] for row in group if row["specimen_id"] != number]
+        if changed:
+            db.execute("UPDATE mentions SET specimen_id = %s WHERE id = ANY(%s)", (number, changed))
+    drop_unused(db)
+
+
+def saved_by_others(db, file_hash: str, upload: str | None, after: str | None = None) -> list[dict]:
+    return db.execute(
+        "SELECT id, file_name, saved_at FROM documents WHERE file_hash = %s AND upload IS DISTINCT FROM %s "
+        "AND (%s::timestamptz IS NULL OR saved_at > %s::timestamptz) ORDER BY saved_at DESC, id", (file_hash, upload, after, after)
+    ).fetchall()
+
+
+def compared(known: dict[int, Field], entries: list[tuple[str, str | None, list[Fact]]]) -> dict[tuple, dict]:
+    result: dict[tuple, dict] = {}
+    for owner, kind, facts in entries:
+        values: dict[int, list[str]] = {}
+        for field, value, _ in known_facts(known, facts):
+            values.setdefault(field.id, []).append(value)
+        if owner != "specimen" and not values:
+            continue
+        codes = [value for number, found in values.items() if owner == "specimen" and known[number].role == "identify" for value in found]
+        place = (owner, *sorted(matching.exact(known[number], value) for number, found in values.items() if known[number].role == "identify" for value in found)) if codes else (owner, kind)
+        repeat = 0
+        while (place, repeat) in result:
+            repeat += 1
+        result[place, repeat] = {"owner": owner, "kind": kind, "code": ", ".join(codes), "values": values}
+    return result
+
+
+def replaced(file_hash: str, upload: str, entries: list[tuple[str, str | None, list[Fact]]]) -> dict | None:
+    with connect() as db:
+        rows = saved_by_others(db, file_hash, upload)
+        if not rows:
+            return None
+        ids = [row["id"] for row in rows]
+        facts = db.execute(
+            "SELECT m.id, m.owner, m.kind, f.field_id, f.value FROM mentions m LEFT JOIN facts f ON f.mention_id = m.id WHERE m.document_id = ANY(%s) "
+            "UNION ALL SELECT 0, 'document', NULL, field_id, value FROM facts WHERE document_id = ANY(%s) AND mention_id IS NULL ORDER BY 1", (ids, ids)
+        ).fetchall()
+        known = {field.id: field for field in load_fields(db)}
+    mentions: dict[int, tuple] = {}
+    for row in facts:
+        found = mentions.setdefault(row["id"], (row["owner"], row["kind"], []))[2]
+        if row["field_id"]:
+            found.append((row["field_id"], row["value"], None))
+    before, after = compared(known, list(mentions.values())), compared(known, entries)
+    differ = []
+    for place in dict.fromkeys((*before, *after)):
+        old, new = before.get(place), after.get(place)
+        about = {key: (new or old)[key] for key in ("owner", "kind", "code")}
+        if not old or not new:
+            differ.append({**about, "only": "new" if new else "old"})
+            continue
+        if old["kind"] != new["kind"]:
+            differ.append({**about, "name": None, "old": old["kind"], "new": new["kind"]})
+        for number in sorted({*old["values"], *new["values"]}):
+            texts = [one["values"].get(number, []) for one in (old, new)]
+            if len({frozenset(matching.exact(known[number], value) for value in found) for found in texts}) > 1:
+                differ.append({**about, "name": known[number].name, "old": ", ".join(texts[0]), "new": ", ".join(texts[1])})
+    return {"at": rows[0]["saved_at"].isoformat(), "file_name": rows[0]["file_name"], "differ": differ, "replace": False}
+
+
+def saved_file(file_hash: str) -> dict | None:
+    with connect() as db:
+        rows = db.execute("SELECT id, saved_at FROM documents WHERE file_hash = %s ORDER BY saved_at DESC", (file_hash,)).fetchall()
+        if not rows:
+            return None
+        people = db.execute(
+            "SELECT DISTINCT patient_id AS id FROM mentions WHERE document_id = ANY(%s) AND patient_id IS NOT NULL ORDER BY 1", ([row["id"] for row in rows],)
+        ).fetchall()
+        return {"at": rows[0]["saved_at"].isoformat(), "patients": [brief(db, row["id"]) for row in people]}
+
+
+def savers(hashes: list[str]) -> dict[str, set[str | None]]:
+    result: dict[str, set[str | None]] = {}
+    with connect() as db:
+        for row in db.execute("SELECT DISTINCT file_hash, upload FROM documents WHERE file_hash = ANY(%s)", (hashes,)):
+            result.setdefault(row["file_hash"], set()).add(row["upload"])
+    return result
+
+
+def keep_only(file_hash: str, ranges: list[tuple[int, int]], upload: str | None = None, seen: str | None = None) -> None:
     with connect() as db:
         lock(db)
+        if saved_by_others(db, file_hash, upload, seen):
+            raise Outdated("document")
         rows = db.execute("SELECT id, first_sheet, last_sheet FROM documents WHERE file_hash = %s", (file_hash,)).fetchall()
         for row in rows:
             if (row["first_sheet"], row["last_sheet"]) not in ranges:
@@ -268,11 +380,22 @@ class Entry:
     clinic: int | None = None
 
 
+@dataclass
+class Specimen:
+    kind: str
+    facts: list[Fact]
+    patient: int | None = None
+    page: int | None = None
+
+
 def save(
-    file_hash: str, file_name: str, first: int, last: int, title: str, content: list, facts: list[Fact], clinics: list[Entry], patients: list[Entry]
+    file_hash: str, file_name: str, first: int, last: int, title: str, content: list, facts: list[Fact], clinics: list[Entry], patients: list[Entry],
+    specimens: list[Specimen] = [], upload: str | None = None, seen: str | None = None,
 ) -> list[dict]:
     with connect() as db:
         lock(db)
+        if saved_by_others(db, file_hash, upload, seen):
+            raise Outdated("document")
         known = {field.id: field for field in load_fields(db)}
         document = stored(db, file_hash, first, last)
         rows = []
@@ -280,11 +403,13 @@ def save(
             own = [[fact for fact in known_facts(known, entry.facts) if fact[0].owner == owner] for entry in entries]
             taken = {entry.choice for entry in entries}
             for entry, values, old in zip(entries, own, before(db, owner, document, own)):
-                status, number, _ = decide(db, owner, known, values, document)
-                if entry.choice == "new" and number and number not in entry.seen:
-                    raise Refused(f"Поки ви перевіряли, у базі з'явився такий самий запис ({WHO[owner]}). Натисніть «Знайти ще раз» у цьому кроці.")
-                if isinstance(entry.choice, int) and not db.execute(f"SELECT 1 FROM {owner}s WHERE id = %s", (entry.choice,)).fetchone():
-                    raise Refused(f"Вибраного запису вже немає в базі ({WHO[owner]}). Натисніть «Знайти ще раз» у цьому кроці.")
+                status, number, candidates = decide(db, owner, known, values, document)
+                gone = isinstance(entry.choice, int) and not db.execute(f"SELECT 1 FROM {owner}s WHERE id = %s", (entry.choice,)).fetchone()
+                appeared = entry.choice == "new" and set(candidates) - set(entry.seen)
+                if appeared and owner == "clinic" and number in appeared:
+                    entry.choice = number
+                elif gone or appeared:
+                    raise Outdated(owner)
                 chosen = own_row(db, owner, document, old, taken) if entry.choice == "new" else None if entry.choice == "none" else entry.choice
                 taken.add(chosen)
                 if owner == "clinic":
@@ -301,11 +426,11 @@ def save(
         if document:
             db.execute("DELETE FROM mentions WHERE document_id = %s", (document,))
             db.execute("DELETE FROM facts WHERE document_id = %s", (document,))
-            db.execute("UPDATE documents SET file_name = %s, title = %s, content = %s WHERE id = %s", (file_name, title, Jsonb(content), document))
+            db.execute("UPDATE documents SET file_name = %s, title = %s, content = %s, upload = %s, saved_at = clock_timestamp() WHERE id = %s", (file_name, title, Jsonb(content), upload, document))
         else:
             document = db.execute(
-                "INSERT INTO documents (file_hash, file_name, first_sheet, last_sheet, title, content) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
-                (file_hash, file_name, first, last, title, Jsonb(content)),
+                "INSERT INTO documents (file_hash, file_name, first_sheet, last_sheet, title, content, upload, saved_at) VALUES (%s, %s, %s, %s, %s, %s, %s, clock_timestamp()) RETURNING id",
+                (file_hash, file_name, first, last, title, Jsonb(content), upload),
             ).fetchone()["id"]
         add_facts(db, document, None, [fact for fact in known_facts(known, facts) if fact[0].owner == "document"])
         for row in rows:
@@ -316,7 +441,14 @@ def save(
                 (document, row["owner"], row["clinic"], row["patient"], row["status"]),
             ).fetchone()["id"]
             add_facts(db, document, row["id"], row["facts"])
-        drop_unused(db)
+        people = [row["id"] for row in rows if row["owner"] == "patient"]
+        for one in specimens:
+            number = db.execute(
+                "INSERT INTO mentions (document_id, owner, parent_id, kind, page) VALUES (%s, 'specimen', %s, %s, %s) RETURNING id",
+                (document, None if one.patient is None else people[one.patient], one.kind, one.page),
+            ).fetchone()["id"]
+            add_facts(db, document, number, [fact for fact in known_facts(known, one.facts) if fact[0].owner == "specimen"])
+        join_specimens(db, [row["patient"] for row in rows if row["patient"]])
         return [{**result(db, row["id"]), "changes": changes(row["before"], current(db, row["patient"]))} for row in rows if row["owner"] == "patient"]
 
 
@@ -378,7 +510,36 @@ def result(db, mention: int) -> dict:
         "fields": shown["document"],
         "facts": shown["patient"],
         "candidates": candidates,
+        "specimens": specimens_of(db, mention, row["document"]),
     }
+
+
+def specimens_of(db, patient: int, document: int) -> list[dict]:
+    return db.execute(
+        "SELECT m.id, m.kind, m.page, m.parent_id IS NULL AS loose, coalesce((SELECT json_agg(json_build_object('name', g.name, 'value', f.value, 'page', f.page) "
+        "ORDER BY g.id, f.id) FROM facts f JOIN fields g ON g.id = f.field_id WHERE f.mention_id = m.id), '[]') AS fields "
+        "FROM mentions m WHERE m.owner = 'specimen' AND m.document_id = %s AND (m.parent_id = %s OR m.parent_id IS NULL) ORDER BY loose, m.id",
+        (document, patient),
+    ).fetchall()
+
+
+def specimens_of_patient(db, patient: int) -> list[dict]:
+    rows = db.execute(
+        "SELECT m.specimen_id AS id, m.kind, m.document_id AS document, m.page, coalesce((SELECT json_agg(json_build_object('name', g.name, 'value', f.value, 'role', g.role) "
+        "ORDER BY g.id, f.id) FROM facts f JOIN fields g ON g.id = f.field_id WHERE f.mention_id = m.id), '[]') AS fields "
+        "FROM mentions m JOIN mentions p ON p.id = m.parent_id WHERE p.patient_id = %s ORDER BY m.id",
+        (patient,),
+    )
+    found: dict[int, dict] = {}
+    for row in rows:
+        one = found.setdefault(row["id"], {"id": row["id"], "kind": row["kind"], "fields": row["fields"], "sources": []})
+        one["sources"].append({"document": row["document"], "page": row["page"]})
+
+    def place(one: dict) -> tuple:
+        code = next((field["value"] for field in one["fields"] if field["role"] == "identify"), "")
+        return SPECIMENS.index(one["kind"]), [(not part.isdigit(), int(part) if part.isdigit() else 0, part) for part in re.findall(r"[0-9]+|[^0-9]+", code.lstrip("#№ "))], one["id"]
+
+    return sorted(found.values(), key=place)
 
 
 def refreshed(records: list[list[dict]]) -> list[list[dict]]:
@@ -410,7 +571,8 @@ def choose(mention: int, patient: int | None) -> dict:
             raise NotFound
         before = current(db, patient)
         db.execute("UPDATE mentions SET patient_id = %s, status = 'confirmed' WHERE id = %s", (patient, mention))
-        drop_unused(db)
+        db.execute("UPDATE mentions SET specimen_id = NULL WHERE parent_id = %s", (mention,))
+        join_specimens(db, [patient])
         return {**result(db, mention), "changes": changes(before, current(db, patient))}
 
 
@@ -430,7 +592,7 @@ def patients(query: str) -> list[dict]:
             "SELECT p.id, count(DISTINCT d.id) AS documents, max(d.created_at) AS latest "
             "FROM patients p JOIN mentions m ON m.patient_id = p.id JOIN documents d ON d.id = m.document_id "
             "WHERE NOT EXISTS (SELECT FROM unnest(%s::text[]) word WHERE NOT EXISTS ("
-            "  SELECT FROM facts f JOIN mentions x ON x.id = f.mention_id WHERE (x.patient_id = p.id OR x.owner = 'clinic' "
+            "  SELECT FROM facts f JOIN mentions x ON x.id = f.mention_id WHERE (x.patient_id = p.id OR x.parent_id IN (SELECT id FROM mentions z WHERE z.patient_id = p.id) OR x.owner = 'clinic' "
             "  AND x.clinic_id IN (SELECT clinic_id FROM mentions y WHERE y.patient_id = p.id)) AND strpos(regexp_replace(f.key, '[ @._+-]', '', 'g'), word) > 0)) "
             "GROUP BY p.id ORDER BY latest DESC, p.id DESC LIMIT 200",
             (words,),
@@ -446,7 +608,7 @@ def patient(number: int) -> dict:
         if not documents:
             raise NotFound
         listed = [{k: v for k, v in result(db, row["id"]).items() if k not in ("patient", "facts", "candidates")} for row in documents]
-        return {**brief(db, number), "fields": record(db, "patient", number), "documents": listed}
+        return {**brief(db, number), "fields": record(db, "patient", number), "specimens": specimens_of_patient(db, number), "documents": listed}
 
 
 def content(mention: int) -> dict:

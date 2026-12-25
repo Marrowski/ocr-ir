@@ -50,18 +50,44 @@ header { position: sticky; top: 0; z-index: 2; background: var(--sheet); border-
 #start h1 { margin: 0 0 4px; font-size: 24px; line-height: 1.2; }
 #start > p { margin: 14px 0; color: var(--muted); }
 #start nav { display: flex; gap: 16px; }
-#drop { display: grid; place-content: center; justify-items: center; gap: 12px; min-height: 260px; padding: 24px; border: 2px dashed var(--line); border-radius: 12px; text-align: center; }
-#drop strong { font-size: 20px; line-height: 1.2; }
-#drop p { margin: 0; color: var(--muted); max-width: 46ch; }
+#start .head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 20px; }
+#drop { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 20px; padding: 18px 24px; border: 2px dashed var(--line); border-radius: 12px; }
+#drop p { margin: 0; color: var(--muted); }
+.empty #drop { flex-direction: column; min-height: 260px; text-align: center; }
 body.dragging #drop { border-color: var(--accent); }
 body.dragging { box-shadow: inset 0 0 0 4px var(--accent); }
-#unfinished { margin: 0 0 20px; }
-#unfinished h2 { margin: 0 0 8px; font-size: 16px; }
-#unfinished ul { margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: 8px; background: var(--sheet); }
-#unfinished li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; padding: 8px 14px; }
-#unfinished li + li { border-top: 1px solid var(--line); }
-#unfinished a { overflow-wrap: anywhere; }
-#unfinished span { flex: 1; min-width: 200px; color: var(--muted); font-size: 14px; }
+#same { display: grid; gap: 8px; margin-top: 16px; }
+.same { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 12px 14px; border: 1px solid var(--line); border-left: 4px solid var(--warn); border-radius: 6px; background: var(--sheet); }
+.same p { flex: 1 1 320px; margin: 0; overflow-wrap: anywhere; }
+.same .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.ahead { margin: 6px 0 0; padding-left: 24px; }
+.replaces { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--warn); border-radius: 6px; }
+.replaces p { margin: 0 0 8px; }
+.replaces .wide { max-height: 320px; overflow: auto; margin-bottom: 10px; }
+.replaces table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.replaces th, .replaces td { padding: 5px 10px; border: 1px solid var(--line); text-align: left; overflow-wrap: anywhere; }
+.replaces label { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+#documents { margin: 24px 0 0; }
+#documents .tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+#filters { display: flex; flex-wrap: wrap; gap: 6px; }
+#filters button { padding: 4px 12px; border-radius: 99px; font-size: 14px; }
+#filters [aria-pressed=true] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+#documents ul { margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: 8px; background: var(--sheet); }
+#documents li { --tone: var(--muted); display: grid; grid-template-columns: minmax(0, 1fr) 210px auto; align-items: center; gap: 4px 16px; padding: 10px 14px; border-left: 4px solid var(--tone); }
+#documents li:first-child { border-top-left-radius: 7px; }
+#documents li:last-child { border-bottom-left-radius: 7px; }
+#documents li + li { border-top: 1px solid var(--line); }
+#documents li[data-state=work] { --tone: var(--accent); }
+#documents li[data-state=review] { --tone: var(--warn); }
+#documents li[data-state=done] { --tone: var(--good); }
+#documents li[data-state=error] { --tone: var(--bad); }
+#documents a { font-weight: 600; overflow-wrap: anywhere; }
+#documents small { display: block; color: var(--muted); font-size: 13px; }
+#documents small.alert { color: var(--bad); }
+#documents .state { color: var(--tone); font-size: 14px; font-weight: 600; }
+#documents .actions { display: flex; gap: 6px; justify-content: flex-end; min-width: 150px; }
+#documents .none { margin: 0; padding: 14px; color: var(--muted); }
+p.note { margin: 14px 0 0; color: var(--ink); font-size: 14px; padding: 10px 14px; border-left: 4px solid var(--warn); border-radius: 4px; background: color-mix(in srgb, var(--warn) 12%, transparent); }
 #problem { margin: 16px 20px 0; color: var(--bad); }
 
 #steps { padding: 16px 20px 40px; }
@@ -166,13 +192,15 @@ th { background: var(--desk); font-weight: 600; }
   #track { flex-wrap: wrap; }
   #track li { flex: 1 1 40%; }
   header { position: static; }
+  #documents li { grid-template-columns: minmax(0, 1fr); }
+  #documents .actions { justify-content: flex-start; }
   .owner fieldset { grid-template-columns: minmax(0, 1fr); }
   .owner .doubt { grid-column: 1; }
 }
 </style>
 </head>
 <body>
-<input type="file" id="file" hidden accept=".pdf,image/png,image/jpeg,image/webp,image/tiff,image/bmp,image/gif">
+<input type="file" id="file" hidden multiple accept=".pdf,image/png,image/jpeg,image/webp,image/tiff,image/bmp,image/gif">
 
 <header hidden>
   <div class="top">
@@ -181,7 +209,7 @@ th { background: var(--desk); font-weight: 600; }
     <button id="copy">Копіювати все</button>
     <button id="txt">Зберегти .txt</button>
     <button id="json">Зберегти .json</button>
-    <button id="other">Інший файл</button>
+    <button id="other">Додати файли</button>
     <a href="#">Усі документи</a>
     <a href="/patients" target="_blank">Пацієнти</a>
     <a href="/admin" target="_blank">Поля</a>
@@ -192,15 +220,17 @@ th { background: var(--desk); font-weight: 600; }
 <main>
   <p id="problem" role="alert" hidden></p>
   <section id="start">
-    <h1>Витягнути дані з документа</h1>
-    <nav><a href="/patients">Пацієнти</a><a href="/admin">Поля (адмін)</a></nav>
+    <div class="head"><h1>Документи</h1><nav><a href="/patients">Пацієнти</a><a href="/admin">Поля (адмін)</a></nav></div>
     <p id="known"></p>
-    <section id="unfinished" hidden><h2>Документи в роботі</h2><ul></ul></section>
     <div id="drop">
-      <strong>Перетягніть документ сюди</strong>
-      <p>PDF або зображення</p>
-      <button id="pick" class="primary">Вибрати файл</button>
+      <button id="pick" class="primary">Вибрати файли</button>
+      <p>або перетягніть їх сюди: PDF чи зображення, можна кілька одразу</p>
     </div>
+    <div id="same" role="status" hidden></div>
+    <section id="documents" hidden>
+      <div class="tools"><div id="filters" role="group" aria-label="Показати"></div><button id="run-all"></button></div>
+      <ul></ul>
+    </section>
   </section>
 
   <div id="steps" hidden>
@@ -221,6 +251,7 @@ th { background: var(--desk); font-weight: 600; }
     </div></section>
     <section class="step" id="clinic"><div class="body"></div></section>
     <section class="step" id="patient"><div class="body"></div></section>
+    <section class="step" id="specimen"><div class="body"></div></section>
     <section class="step" id="clinic_match"><div class="body"></div></section>
     <section class="step" id="patient_match"><div class="body"></div></section>
   </div>
@@ -235,16 +266,17 @@ const el = (tag, className, text) => {
   if (text !== undefined) node.textContent = text;
   return node;
 };
-const OWNERS = { clinic: "Клініка", patient: "Пацієнт", document: "Документ" };
+const OWNERS = { clinic: "Клініка", patient: "Пацієнт", document: "Документ", specimen: "Спецімени" };
 const STEPS = {
-  read: "Витягування IR", clinic: "Екстракція клініки", patient: "Екстракція пацієнта", clinic_match: "Матчинг клініки", patient_match: "Матчинг пацієнта",
+  read: "Витягування IR", clinic: "Екстракція клініки", patient: "Екстракція пацієнта", specimen: "Екстракція спеціменів", clinic_match: "Матчинг клініки", patient_match: "Матчинг пацієнта",
 };
 const ORDER = Object.keys(STEPS);
-const LOOKS_FOR = { clinic: ["clinic"], patient: ["patient", "document"] };
+const LOOKS_FOR = { clinic: ["clinic"], patient: ["patient", "document"], specimen: ["specimen"] };
 const MATCHES = { clinic_match: "clinic", patient_match: "patient" };
-const STATUSES = { pending: "Pending", work: "In progress", review: "Waiting for review", done: "Completed", error: "Помилка" };
+const STATUSES = { pending: "Pending", work: "In progress", review: "Waiting for review", done: "Completed", waiting: "У черзі", error: "Помилка" };
 
 let doc = null;
+let wanted = [];
 let abort = null;
 let step = "";
 let loading = false;
@@ -257,31 +289,72 @@ function problem(text) {
   $("problem").hidden = !text;
 }
 
-async function open(file) {
-  if (!file || loading) return;
+async function upload(file, repeat = false) {
+  const response = await fetch(`/api/documents?name=${encodeURIComponent(file.name)}${repeat ? "&repeat=true" : ""}`, { method: "POST", body: file });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.detail || "Не вдалося відкрити файл.");
+  return body;
+}
+
+const moment = text => when(new Date(text) / 1000);
+
+function askAgain(file, { uploads, saved }) {
+  const box = el("div", "same"), text = el("p"), actions = el("div", "actions");
+  text.append(el("b", "", file.name), uploads.length ? " уже є в списку" : " уже збережено", uploads.length && uploads[0].name !== file.name ? ` під назвою «${uploads[0].name}»` : "",
+    saved ? `${uploads.length ? " і збережено" : ""} в базі ${moment(saved.at)}` : "");
+  if (saved?.patients.length) text.append(". Пацієнт: ", ...saved.patients.flatMap((one, n) => [n ? ", " : "", patientLink(one)]));
+  text.append(". Файл не додано.");
+  const close = () => { box.remove(); $("same").hidden = !$("same").children.length; };
+  if (uploads.length) {
+    const show = el("button", "primary", "Відкрити наявний");
+    show.onclick = () => { close(); location.hash = uploads[0].id; };
+    actions.append(show);
+  }
+  const repeat = el("button", "", "Обробити ще раз"), skip = el("button", "", uploads.length ? "Не додавати" : "Закрити");
+  repeat.onclick = () => { close(); open([file], true); };
+  skip.onclick = close;
+  actions.append(repeat, skip);
+  box.append(text, actions);
+  $("same").append(box);
+  $("same").hidden = false;
+}
+
+async function open(files, repeat = false) {
+  files = [...files];
+  if (!files.length || loading) return;
   problem();
   loading = true;
   $("pick").disabled = $("other").disabled = true;
-  $("pick").textContent = "Завантаження…";
+  const failed = [], added = [], same = [];
   try {
     if (!await flush()) return;
-    const response = await fetch("/api/documents?name=" + encodeURIComponent(file.name), { method: "POST", body: file });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.detail || "Не вдалося відкрити файл.");
-    await load(body.id);
+    for (const [n, file] of files.entries()) {
+      $("pick").textContent = files.length > 1 ? `Завантаження ${n + 1} з ${files.length}…` : "Завантаження…";
+      try {
+        const given = await upload(file, repeat);
+        if (given.id) added.push(given.id); else same.push([file, given.same]);
+      } catch (error) {
+        failed.push(`${file.name}: ${error instanceof TypeError ? "сервер не відповідає" : error.message}`);
+      }
+      if (!doc) await showDocuments();
+    }
+    if (files.length === 1 && added.length) await load(added[0]);
+    else if ((added.length || same.length) && doc) location.hash = "";
+    for (const one of same) askAgain(...one);
   } catch (error) {
-    problem(error instanceof TypeError ? "Сервер не відповідає. Перевірте, чи запущено app.py." : error.message);
+    failed.push(error.message);
   } finally {
     loading = false;
     $("pick").disabled = $("other").disabled = false;
-    $("pick").textContent = "Вибрати файл";
+    $("pick").textContent = "Вибрати файли";
   }
+  if (failed.length) setTimeout(() => problem(`Не додано. ${failed.join(" ")}`), 100);
 }
 
 async function load(id) {
   const given = await api("/api/documents/" + id);
   leave();
-  doc = { id, pages: [], open: {}, drawn: 0, errors: {} };
+  doc = { id, pages: [], open: {}, drawn: 0, errors: {}, notes: {} };
   view.at = 0;
   adopt(doc, given);
   doc.open[given.running || ORDER[Math.min(doc.passed, ORDER.length - 1)]] = true;
@@ -298,7 +371,7 @@ function leave() {
 }
 
 function adopt(current, given) {
-  const { name, model, queued, started, tokens, times, documents, passed, statuses, error, records } = given;
+  const { name, model, queued, started, tokens, times, documents, passed, statuses, error, note, records } = given;
   const now = ORDER[passed], same = current.pages.length === given.sheets.length && given.sheets.every(({ page, part }, i) => current.pages[i].n === page && current.pages[i].part === part);
   if (!same) current.pages = given.sheets.map(({ page, part }) => sheet(page, part, given.sheets.filter(one => one.page === page).length));
   given.sheets.forEach(({ blocks }, i) => {
@@ -308,9 +381,9 @@ function adopt(current, given) {
     if (page.state !== "error" || page.blocks) page.state = page.blocks ? "read" : "idle";
   });
   Object.assign(current, {
-    name, model, queued, started, tokens, times, documents, passed, ready: statuses[now] === "review", errors: error ? { [now]: error } : {}, people: records,
-    fields: documents.map((_, i) => ({ clinic: given.clinics[i] || [], patient: given.patients[i] || [], document: given.fields[i] || [] })),
-    choices: { clinic: given.clinic_choices, patient: given.patient_choices },
+    name, model, queued, started, tokens, times, documents, passed, ready: statuses[now] === "review", waiting: statuses[now] === "waiting", ahead: given.ahead || [], errors: error ? { [now]: error } : {}, notes: note ? { [now]: note } : {}, people: records,
+    fields: documents.map((_, i) => ({ clinic: given.clinics[i] || [], patient: given.patients[i] || [], document: given.fields[i] || [], specimen: given.specimens[i] || [] })),
+    choices: { clinic: given.clinic_choices, patient: given.patient_choices }, saved: given.saved?.at ? given.saved : null,
   });
   current.drawn++;
   if (!same && doc === current && $("start").hidden) build();
@@ -333,6 +406,7 @@ const describe = {
   },
   clinic: () => describeFields("clinic", "Модель шукає клініку в підтвердженому тексті"),
   patient: () => describeFields("patient", "Модель шукає пацієнта в підтвердженому тексті"),
+  specimen: () => describeSpecimens(),
   clinic_match: () => describeMatch("clinic_match", "Пошук цієї клініки в базі"),
   patient_match: () => doc.passed === ORDER.length ? { sum: "Документ збережено в базі", again: ["Знайти ще раз", () => again("patient_match")] }
     : describeMatch("patient_match", doc.people.length ? "У базі збережено попередню версію" : "Пошук цього пацієнта в базі та збереження документа"),
@@ -347,14 +421,26 @@ function describeFields(name, waiting) {
   return { sum: reached(name) ? sum : waiting, start: ["Витягти поля", () => start(name)], again: ["Витягти знову", () => again(name)] };
 }
 
+function describeSpecimens() {
+  const all = doc.documents.flatMap((_, index) => entriesOf(index, "specimen"));
+  const lost = doc.documents.reduce((sum, _, index) => sum + entriesOf(index, "specimen").filter(one => !patientOf(index, one)).length, 0);
+  const counts = Object.entries(KINDS).map(([kind, [, many]]) => [many, all.filter(one => one.kind === kind).length]).filter(([, count]) => count);
+  const sum = (counts.map(([many, count]) => `${many}: ${count}`).join(", ") || "У документі їх не знайдено") + (lost ? `. Без пацієнта: ${lost}` : "");
+  return {
+    sum: reached("specimen") ? sum : "Модель шукає яйцеклітини, ембріони, сперму та плід",
+    start: ["Знайти спецімени", () => start("specimen")], again: ["Знайти знову", () => again("specimen")],
+  };
+}
+
 function describeMatch(name, waiting) {
   const owner = MATCHES[name], choices = (doc.choices[owner] || []).flat(), open = choices.some(one => one.choice === null);
+  const keeps = owner === "patient" && doc.saved && !doc.saved.replace;
   const count = kind => choices.filter(one => kind === "found" ? typeof one.choice === "number" : one.choice === kind).length;
   const sum = choices.length > 1 ? [["знайдено в базі", "found"], ["нових", "new"], ["без клініки", "none"]].filter(([, kind]) => count(kind)).map(([text, kind]) => `${text}: ${count(kind)}`).join(", ")
     : { new: "Нова клініка", none: "Без клініки" }[choices[0]?.choice] || "Знайдено в базі";
   return {
-    sum: !reached(name) ? waiting : open ? (owner === "clinic" ? "Виберіть клініку" : "Виберіть пацієнта") : doc.passed > ORDER.indexOf(name) ? sum : "Перевірте вибір і підтвердьте",
-    blocked: open, start: ["Знайти в базі", () => start(name)], again: ["Знайти ще раз", () => again(name)],
+    sum: !reached(name) ? waiting : open ? (owner === "clinic" ? "Виберіть клініку" : "Виберіть пацієнта") : keeps ? "Цей файл уже збережено: вирішіть, чи замінити дані" : doc.passed > ORDER.indexOf(name) ? sum : "Перевірте вибір і підтвердьте",
+    blocked: open || keeps, start: ["Знайти в базі", () => start(name)], again: ["Знайти ще раз", () => again(name)],
   };
 }
 
@@ -363,6 +449,7 @@ const reached = name => ORDER.indexOf(name) < doc.passed || (ORDER.indexOf(name)
 function stepOf(name) {
   const { sum, start, again, blocked } = describe[name](), at = ORDER.indexOf(name);
   if (abort && step === name) return { state: "work", sum: doc.queued ? "У черзі: документ чекає на вільний обробник" : name === "read" ? sum.replace(". Прочитано не все", "") : "Працює…" };
+  if (at === doc.passed && doc.waiting) return { state: "waiting", sum: doc.ahead.length ? `Спершу завершіть: ${doc.ahead.map(one => one.name).join(", ")}` : "Зараз почнеться" };
   const state = at < doc.passed ? "done" : reached(name) ? "review" : "pending";
   const buttons = state === "review" ? [["Approve", () => approve(name), true, blocked], again]
     : state === "done" ? [again] : at === doc.passed ? [[...start, true]] : [];
@@ -374,7 +461,7 @@ function back(name) {
   schedule(name);
   const at = ORDER.indexOf(name);
   if (at < doc.passed) {
-    Object.assign(doc, { passed: at, ready: true });
+    Object.assign(doc, { passed: at, ready: true, waiting: false });
     refresh();
   }
   refreshSteps();
@@ -460,6 +547,10 @@ function refresh() {
   refreshSteps();
   for (const name in LOOKS_FOR) showFields(name);
   for (const name in MATCHES) showMatch(name);
+  if (doc.waiting && !doc.watched) {
+    doc.watched = true;
+    watchTurn(doc);
+  }
 }
 
 function build() {
@@ -609,10 +700,37 @@ function outdated(name, ...depends) {
   return place;
 }
 
+function waitingBox(place) {
+  const list = el("ol", "ahead"), text = el("p", "hint", "Документи одного пацієнта обробляються по черзі, щоб кожен наступний бачив те, що зберіг попередній. Цей продовжиться сам, коли перед ним нікого не залишиться.");
+  for (const { id, name } of doc.ahead) {
+    const item = el("li"), link = el("a", "", name);
+    link.href = "#" + id;
+    item.append(link);
+    list.append(item);
+  }
+  place.replaceChildren(...(doc.ahead.length ? [el("p", "hint", "Перед ним у черзі:"), list] : []), text);
+}
+
+async function watchTurn(current) {
+  while (doc === current && current.waiting && !abort) {
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    if (doc !== current || !current.waiting || abort || saving.name || saving.busy) continue;
+    const given = await api("/api/documents/" + current.id).catch(() => null);
+    if (!given || doc !== current || !current.waiting || abort || saving.name || saving.busy) continue;
+    const before = JSON.stringify(current.ahead);
+    if (!given.running && Object.values(given.statuses).includes("waiting") && JSON.stringify(given.ahead) === before) continue;
+    adopt(current, given);
+    refresh();
+    if (given.running) follow(given.running, signal => fetch(`/api/documents/${current.id}/events`, { signal }));
+  }
+  current.watched = false;
+}
+
 function showFields(name) {
   const working = abort && step === name;
   const place = outdated(name, working && doc.finding, doc.drawn);
   if (!place) return;
+  if (doc.waiting && ORDER[doc.passed] === name) return waitingBox(place);
   if (!reached(name) && !working) {
     place.replaceChildren(el("p", "hint", "Почнеться, коли буде підтверджено попередній крок. Знайдені значення можна буде виправити."));
     return;
@@ -627,8 +745,10 @@ const hasClinics = index => entriesOf(index, "clinic").some(filled);
 
 const called = entry => entry.fields.filter(field => field.identify && field.type === "varchar").map(field => field.value.trim()).filter(Boolean).join(" ")
   || entry.fields.find(field => field.value.trim())?.value.trim() || "";
-const numbered = (index, owner, n) => OWNERS[owner] + (entriesOf(index, owner).length > 1 ? ` ${n + 1}` : "");
+const numbered = (index, owner, n) => owner === "specimen" ? `${KINDS[entriesOf(index, owner)[n].kind][0]} (${n + 1})` : OWNERS[owner] + (entriesOf(index, owner).length > 1 ? ` ${n + 1}` : "");
 const clinicOf = (index, entry) => entriesOf(index, "clinic").find(clinic => clinic.key === entry.clinic);
+const patientOf = (index, entry) => entriesOf(index, "patient").find(patient => patient.key === entry.patient);
+const patientName = (index, patient) => called(patient) || `${numbered(index, "patient", entriesOf(index, "patient").indexOf(patient))} без імені`;
 const clinicName = (index, clinic) => called(clinic) || `${numbered(index, "clinic", entriesOf(index, "clinic").indexOf(clinic))} без назви`;
 
 function ownerBoxes(of, index, owner) {
@@ -640,7 +760,17 @@ function ownerBoxes(of, index, owner) {
     return [box];
   }
   const entries = entriesOf(index, owner), boxes = entries.map((_, n) => entryBox(of, index, owner, n));
-  if (owner !== "document" && entries[0]?.fields.length && !abort) {
+  if (owner === "specimen" && !abort) {
+    if (!entries.length) boxes.push(el("p", "hint", "У документі не знайдено жодного спецімена. Якщо він є, додайте його вручну."));
+    const more = el("button", "add", "Додати спецімен"), patients = entriesOf(index, "patient");
+    more.onclick = () => changeEntries(of, () => entries.push({
+      key: crypto.randomUUID(), moved: true, clinic: null, patient: patients.length === 1 ? patients[0].key : null, kind: "embryo", page: null,
+      fields: wanted.filter(field => field.active && field.owner === "specimen").map(({ id, name, type, role, multiple }) => ({
+        id, name, type, multiple, identify: role === "identify", value: "", page: null, edited: false,
+      })),
+    }));
+    boxes.push(more);
+  } else if (owner !== "document" && entries[0]?.fields.length && !abort) {
     const more = el("button", "add", owner === "clinic" ? "Додати клініку" : "Додати пацієнта");
     more.onclick = () => changeEntries(of, () => entries.push({
       key: crypto.randomUUID(), moved: false, clinic: null, fields: entries[0].fields.map(field => ({ ...field, value: "", page: null, edited: false })),
@@ -657,11 +787,19 @@ function changeEntries(name, change) {
   refresh();
 }
 
+function pageButton(page) {
+  const go = el("button", "small", `стор. ${page}`);
+  go.type = "button";
+  go.title = "Показати сторінку, де це написано";
+  go.onclick = () => showPage(page);
+  return go;
+}
+
 function entryBox(of, index, owner, at) {
   const entries = entriesOf(index, owner), entry = entries[at], found = entry.fields;
   const box = el("div", "owner"), heading = el("h3", "", numbered(index, owner, at));
   box.append(heading);
-  if (entries.length > 1 && !abort) {
+  if ((entries.length > 1 || owner === "specimen") && !abort) {
     const remove = el("button", "small", "Прибрати");
     remove.setAttribute("aria-label", `Прибрати: ${numbered(index, owner, at)}`);
     remove.onclick = () => {
@@ -670,12 +808,35 @@ function entryBox(of, index, owner, at) {
     };
     heading.append(" ", remove);
   }
-  if (!found.length) {
+  if (owner === "specimen" && entry.page) heading.append(" ", pageButton(entry.page));
+  if (!found.length && owner !== "specimen") {
     box.append(el("p", "", "Полів ще немає. Їх створює адмін."));
     return box;
   }
   const set = el("fieldset");
   set.disabled = !!abort;
+  if (owner === "specimen") {
+    const what = el("label", "", "Що це"), kinds = el("select"), whose = el("label", "", "Чий це спецімен"), people = el("select");
+    const doubt = el("div", "doubt", "У документі не видно, якого пацієнта це спецімен. Виберіть його.");
+    kinds.id = what.htmlFor = `kind-${index}-${at}`;
+    kinds.append(...Object.entries(KINDS).map(([kind, [one]]) => new Option(one, kind)));
+    kinds.value = entry.kind;
+    kinds.onchange = () => {
+      Object.assign(entry, { kind: kinds.value, moved: true });
+      heading.firstChild.textContent = numbered(index, owner, at);
+      back(of);
+    };
+    people.id = whose.htmlFor = `whose-${index}-${at}`;
+    people.append(new Option("Не вибрано", ""), ...entriesOf(index, "patient").map(patient => new Option(patientName(index, patient), patient.key)));
+    people.value = patientOf(index, entry) ? entry.patient : "";
+    doubt.hidden = !!people.value;
+    people.onchange = () => {
+      Object.assign(entry, { patient: people.value || null, moved: true });
+      doubt.hidden = !!people.value;
+      back(of);
+    };
+    set.append(what, kinds, el("span"), whose, people, el("span"), doubt);
+  }
   if (owner === "patient" && hasClinics(index)) {
     const name = el("label", "", "Належить до клініки"), select = el("select"), doubt = el("div", "doubt", "У документі не видно, до якої клініки належить пацієнт. Виберіть її.");
     select.id = name.htmlFor = `clinic-${index}-${at}`;
@@ -703,13 +864,7 @@ function entryBox(of, index, owner, at) {
       check();
       back(of);
     };
-    if (field.page) {
-      const go = el("button", "small", `стор. ${field.page}`);
-      go.type = "button";
-      go.title = "Показати сторінку, де це написано";
-      go.onclick = () => showPage(field.page);
-      where.append(go);
-    }
+    if (field.page) where.append(pageButton(field.page));
     set.append(name, value, where, doubt);
   });
   box.append(set);
@@ -720,13 +875,39 @@ function showMatch(name) {
   const owner = MATCHES[name], saved = owner === "patient" && doc.passed === ORDER.length;
   const place = outdated(name, saved && doc.people, doc.choices[owner]?.map(all => all.map(one => one.options.map(option => option.id))), doc.drawn);
   if (!place) return;
+  if (doc.waiting && ORDER[doc.passed] === name) return waitingBox(place);
   if (saved) {
     place.replaceChildren(...eachDocument(index => doc.people[index].map((_, n) => savedCard(index, n))));
   } else if (!reached(name)) {
     place.replaceChildren(el("p", "hint", owner === "clinic" ? "Порівнює клініку з тими, що вже є в базі." : "Порівнює пацієнта з тими, що вже є в базі. Документ записується в базу лише після Approve у цьому кроці."));
   } else {
-    place.replaceChildren(...eachDocument(index => doc.choices[owner][index].map((_, n) => choiceBox(name, index, n))));
+    const boxes = eachDocument(index => doc.choices[owner][index].map((_, n) => choiceBox(name, index, n)));
+    place.replaceChildren(...(doc.notes[name] ? [el("p", "note", doc.notes[name])] : []), ...(owner === "patient" && doc.saved ? [replaceBox(name)] : []), ...boxes);
   }
+}
+
+function replaceBox(name) {
+  const { at, differ, replace } = doc.saved, box = el("div", "replaces"), line = el("label"), tick = el("input");
+  box.append(el("p", "", `Цей самий файл уже збережено в базі ${moment(at)}. Approve замінить збережені дані, разом із виправленнями, які в них зробили.`));
+  if (differ.length) {
+    const wide = el("div", "wide"), table = el("table"), head = table.createTHead().insertRow(), body = table.createTBody();
+    for (const text of ["Де", "Поле", "Збережено", "У цьому документі"]) head.append(el("th", "", text));
+    for (const one of differ) {
+      const row = body.insertRow(), kind = text => KINDS[text]?.[0] || text;
+      const texts = one.only ? ["", one.only === "old" ? "є" : "немає", one.only === "new" ? "є" : "немає"] : one.name === null ? ["Вид", kind(one.old), kind(one.new)] : [one.name, one.old || "немає", one.new || "немає"];
+      for (const text of [one.kind ? `${kind(one.kind)} ${one.code}`.trim() : OWNERS[one.owner], ...texts]) row.insertCell().textContent = text;
+    }
+    wide.append(table);
+    box.append(el("p", "", `Відмінностей: ${differ.length}`), wide);
+  } else {
+    box.append(el("p", "", "Значення полів однакові."));
+  }
+  Object.assign(tick, { type: "checkbox", checked: replace, disabled: !!abort });
+  tick.onchange = () => { doc.saved.replace = tick.checked; back(name); };
+  line.append(tick, "Замінити збережені дані");
+  box.append(line);
+  box.append(el("p", "hint", "Щоб залишити збережене, нічого не підтверджуйте й видаліть цей документ зі списку."));
+  return box;
 }
 
 function savedCard(index, n) {
@@ -858,9 +1039,10 @@ function begins(current, name) {
   const at = ORDER.indexOf(name);
   if (current.shownStep !== name) for (const earlier of ORDER.slice(0, at)) current.open[earlier] = false;
   current.shownStep = name;
-  Object.assign(current, { passed: at, ready: false, finding: null });
+  Object.assign(current, { passed: at, ready: false, waiting: false, finding: null });
   current.open[name] = true;
   delete current.errors[name];
+  current.notes = {};
   current.drawn++;
 }
 
@@ -884,7 +1066,8 @@ function valuesOf(name) {
   if (name === "read") return { sheets: doc.pages.filter(page => page.dirty).map(page => ({ page: page.n, part: page.part, blocks: page.blocks })) };
   if (name === "clinic") return { clinics: doc.fields.map(found => found.clinic) };
   if (name === "patient") return { patients: doc.fields.map(found => found.patient), fields: doc.fields.map(found => found.document) };
-  return { choices: doc.choices[MATCHES[name]].map(all => all.map(one => one.choice)) };
+  if (name === "specimen") return { specimens: doc.fields.map(found => found.specimen) };
+  return { choices: doc.choices[MATCHES[name]].map(all => all.map(one => one.choice)), ...(name === "patient_match" && doc.saved ? { replace: doc.saved.replace } : {}) };
 }
 
 function flush() {
@@ -1115,13 +1298,14 @@ function parts() {
   const documents = doc.documents.length ? doc.documents : [{ title: null, first: 1, last: doc.pages.length }];
   return documents.map((d, index) => ({
     ...d, pages: doc.pages.slice(d.first - 1, d.last),
-    found: Object.fromEntries(Object.keys(OWNERS).map(owner => [owner, entriesOf(index, owner).filter(entry => entry.fields.length)])), index,
+    found: Object.fromEntries(Object.keys(OWNERS).map(owner => [owner, entriesOf(index, owner).filter(entry => owner === "specimen" || entry.fields.length)])), index,
   }));
 }
 
 const fieldsText = ({ found, index }) => Object.keys(OWNERS).flatMap(owner => found[owner].map((entry, n) => {
   const lines = entry.fields.map(f => `${f.name}: ${f.value.trim().split("\n").join("; ") || "не знайдено"}`);
   if (owner === "patient" && hasClinics(index)) lines.unshift(`Належить до клініки: ${clinicOf(index, entry) ? clinicName(index, clinicOf(index, entry)) : "не вибрано"}`);
+  if (owner === "specimen") lines.unshift(`Пацієнт: ${patientOf(index, entry) ? patientName(index, patientOf(index, entry)) : "не вибрано"}`);
   return `[${numbered(index, owner, n)}]\n\n${lines.join("\n")}\n\n`;
 })).join("");
 const partText = part => fieldsText(part)
@@ -1139,6 +1323,10 @@ const json = () => JSON.stringify({
     patients: found.patient.map(entry => {
       const at = found.clinic.findIndex(({ key }) => key === entry.clinic);
       return { clinic: at < 0 ? null : at, fields: plainFields(entry) };
+    }),
+    specimens: found.specimen.map(entry => {
+      const at = found.patient.findIndex(({ key }) => key === entry.patient);
+      return { kind: entry.kind, patient: at < 0 ? null : at, page: entry.page, fields: plainFields(entry) };
     }),
     pages: pages.map(p => ({ page: p.n, ...(p.parts > 1 ? { part: p.part + 1 } : {}), complete: complete(p), blocks: cleaned(p.blocks) })),
   })),
@@ -1179,6 +1367,7 @@ addEventListener("keydown", event => {
   turnTo(view.at + turn);
 });
 api("/api/fields").then(fields => {
+  wanted = fields;
   const count = fields.filter(field => field.active).length;
   $("known").textContent = count ? `Крім тексту й таблиць система витягне всі поля, які створив адмін: ${count}.`
     : "Система ще не знає жодного поля, тому витягне лише текст і таблиці. Поля створює адмін.";
@@ -1190,21 +1379,112 @@ addEventListener("beforeunload", event => {
 });
 
 const when = seconds => new Date(seconds * 1000).toLocaleString("uk", { day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" });
-async function showUnfinished() {
-  const found = await api("/api/documents").catch(() => []);
-  $("unfinished").hidden = !found.length;
-  $("unfinished").querySelector("ul").replaceChildren(...found.map(one => {
-    const item = el("li"), link = el("a", "", one.name), remove = el("button", "small", "Видалити");
-    link.href = "#" + one.id;
-    remove.setAttribute("aria-label", `Видалити: ${one.name}`);
-    remove.onclick = async () => {
-      if (!confirm(`Видалити «${one.name}» з роботи? Те, що вже збережено в базі пацієнтів, залишиться.`)) return;
-      await api(`/api/documents/${one.id}/delete`, {}).catch(error => problem(error.message));
-      showUnfinished();
-    };
-    item.append(link, el("span", "", `${one.step ? `${STEPS[one.step]}: ${STATUSES[one.status]}` : "Збережено в базі"}, ${when(one.touched)}`), remove);
-    return item;
+const FILTERS = {
+  all: ["Усі", () => true],
+  review: ["Чекають на вас", one => ["review", "error"].includes(one.status) || fresh(one)],
+  work: ["Обробляються", one => one.status === "work"],
+  waiting: ["У черзі пацієнта", one => one.status === "waiting"],
+  done: ["Збережені", one => one.status === "done"],
+};
+const fresh = one => one.status === "pending";
+const list = { found: [], filter: "all", shown: "", timer: 0 };
+
+function stateOf(one) {
+  if (one.queued) return ["У черзі", STEPS[one.step]];
+  if (one.status === "done") return one.replaced ? ["Замінено", "у базі дані з іншого завантаження цього файлу"] : ["Збережено в базі", ""];
+  if (one.status === "waiting") return ["У черзі пацієнта", one.ahead.length ? `Спершу: ${one.ahead.map(other => other.name).join(", ")}` : "Зараз почнеться"];
+  const at = `Крок ${one.passed + 1} з ${ORDER.length}: ${STEPS[one.step]}`;
+  if (fresh(one)) return [one.read || one.passed ? "Зупинено" : "Не розпочато", at];
+  const pages = one.step === "read" && one.status === "work" ? `. Сторінок: ${one.read} з ${one.pages}` : "";
+  return [{ work: "Обробляється", review: "Чекає на перевірку", error: "Помилка" }[one.status], at + pages];
+}
+
+async function begin(ones) {
+  problem();
+  for (const one of ones) {
+    try {
+      const response = await fetch(`/api/documents/${one.id}/run`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ step: one.step, action: "start" }),
+      });
+      if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || "Помилка сервера.");
+      await response.body.cancel();
+    } catch (error) {
+      problem(`${one.name}: ${error instanceof TypeError ? "сервер не відповідає." : error.message}`);
+      break;
+    }
+  }
+  showDocuments();
+}
+
+function documentRow(one) {
+  const item = el("li"), about = el("div"), link = el("a", "", one.name), state = el("div"), actions = el("div", "actions");
+  const others = list.found.filter(other => other !== one && other.patients.some(name => one.patients.includes(name))).length;
+  item.dataset.state = one.status;
+  link.href = "#" + one.id;
+  about.append(link);
+  if (one.patients.length) about.append(el("small", "", `Пацієнт: ${one.patients.join("; ")}` + (others ? `. Ще документів цього пацієнта в списку: ${others}` : "")));
+  about.append(el("small", "", `Сторінок: ${one.pages}, ${when(one.touched)}`));
+  if (one.problem) about.append(el("small", "alert", one.problem));
+  const [title, detail] = stateOf(one);
+  state.append(el("span", "state", title), el("small", "", detail));
+  if (fresh(one)) {
+    const start = el("button", "small", one.read || one.passed ? "Продовжити" : "Почати");
+    start.setAttribute("aria-label", `${start.textContent}: ${one.name}`);
+    start.onclick = () => { start.disabled = true; begin([one]); };
+    actions.append(start);
+  }
+  const remove = el("button", "small", "Видалити");
+  remove.setAttribute("aria-label", `Видалити: ${one.name}`);
+  remove.onclick = async () => {
+    if (!confirm(`Видалити «${one.name}» з роботи? Те, що вже збережено в базі пацієнтів, залишиться.`)) return;
+    await api(`/api/documents/${one.id}/delete`, {}).catch(error => problem(error.message));
+    showDocuments();
+  };
+  actions.append(remove);
+  item.append(about, state, actions);
+  return item;
+}
+
+function drawDocuments() {
+  const { found, filter } = list, key = JSON.stringify([found, filter]);
+  if (key === list.shown) return;
+  list.shown = key;
+  $("start").classList.toggle("empty", !found.length);
+  $("documents").hidden = !found.length;
+  const held = document.activeElement?.closest("#documents") && [document.activeElement.getAttribute("aria-label"), document.activeElement.textContent, document.activeElement.getAttribute("href")];
+  $("filters").replaceChildren(...Object.entries(FILTERS).map(([name, [title, fits]]) => {
+    const button = el("button", "", `${title} (${found.filter(fits).length})`);
+    button.setAttribute("aria-label", title);
+    button.setAttribute("aria-pressed", filter === name);
+    button.onclick = () => { list.filter = name; drawDocuments(); };
+    return button;
   }));
+  const waiting = found.filter(fresh), shown = found.filter(FILTERS[filter][1]);
+  $("run-all").hidden = waiting.length < 2;
+  $("run-all").textContent = `Почати всі (${waiting.length})`;
+  $("run-all").onclick = () => { $("run-all").disabled = true; begin(waiting).finally(() => $("run-all").disabled = false); };
+  const rows = shown.map(documentRow);
+  if (!rows.length) rows.push(el("li", "none", "Тут порожньо."));
+  $("documents").querySelector("ul").replaceChildren(...rows);
+  if (held) [...$("documents").querySelectorAll("a, button")].find(node => held[0] ? node.getAttribute("aria-label") === held[0] : node.getAttribute("href") === held[2] && node.textContent === held[1])?.focus({ preventScroll: true });
+}
+
+async function showDocuments() {
+  clearTimeout(list.timer);
+  const found = await api("/api/documents").catch(() => null);
+  if (doc) return;
+  if (found) {
+    list.found = found;
+    drawDocuments();
+  }
+  clearTimeout(list.timer);
+  list.timer = setTimeout(watchDocuments, 3000);
+}
+
+function watchDocuments() {
+  if (doc) return;
+  if (document.hidden) list.timer = setTimeout(watchDocuments, 3000);
+  else showDocuments();
 }
 
 async function navigate() {
@@ -1225,7 +1505,7 @@ async function navigate() {
   doc = null;
   document.querySelector("header").hidden = $("steps").hidden = true;
   $("start").hidden = false;
-  showUnfinished();
+  showDocuments();
 }
 addEventListener("hashchange", navigate);
 navigate();
@@ -1241,7 +1521,7 @@ $("copy").onclick = async () => {
 $("txt").onclick = () => save(plain(), base() + ".txt", "text/plain;charset=utf-8");
 $("json").onclick = () => save(json(), base() + ".json", "application/json");
 $("pick").onclick = $("other").onclick = () => $("file").click();
-$("file").onchange = event => { open(event.target.files[0]); event.target.value = ""; };
+$("file").onchange = event => { open(event.target.files); event.target.value = ""; };
 
 let depth = 0;
 addEventListener("dragenter", () => { depth++; document.body.classList.add("dragging"); });
@@ -1251,7 +1531,7 @@ addEventListener("drop", event => {
   event.preventDefault();
   depth = 0;
   document.body.classList.remove("dragging");
-  open(event.dataTransfer.files[0]);
+  open(event.dataTransfer.files);
 });
 </script>
 </body>

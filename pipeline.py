@@ -1,19 +1,13 @@
-import base64
 import datetime
-import json
-import os
 import re
-import ssl
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import wraps
-from pathlib import Path
 from typing import Annotated, Literal, TypedDict
 
 import cv2
 import numpy as np
-import openai
 from langgraph.config import get_stream_writer
 from langgraph.runtime import get_runtime
 from langgraph.graph import END, START, StateGraph
@@ -21,18 +15,19 @@ from langgraph.types import Send
 from pydantic import BaseModel, BeforeValidator, Field, ValidationError, ValidationInfo, field_validator, model_validator
 
 import ruling
+from core import add_tokens, merge
+from core.llm import ModelError, ask
 from matching import Field as Wanted, identifies, same_in_document, squash
 
-ROOT = Path(__file__).parent
 SPLIT_FILES = False
-MAX_TOKENS = 8_000
-MAX_ATTEMPTS = 3
 PARALLEL = 2
+SPECIMENS_AT_ONCE = 12
 THREADS = 1000
 SMALL_TABLE = 100
 SMALL_TABLES_AREA = 125_000
 PAGE_BANDS = 2
 CROP_MARGIN = 15
+CYRILLIC = r"[\u0400-\u04ff]"
 ARROW_ENDS = {"⊥", "⟂", "≠", "±", "┴", "+", "|", "↧", "T", "L"}
 IMAGE_PIXELS = 1_000_000
 DOCUMENT_CHARS = 24_000
@@ -155,6 +150,9 @@ class Grid(BaseModel):
                 for c, text in enumerate(row):
                     if text not in marks:
                         continue
+                    if not down and all(result.is_open(r, i) for i in range(c, len(row))):
+                        row[c] = ""
+                        continue
                     track = [(i, c) for i in range(r, -1, -1)] if down else [(r, i) for i in range(c, -1, -1)]
                     source = next((n for n, cell in enumerate(track) if not result.is_open(*cell)), None)
                     if source is None:
@@ -169,6 +167,10 @@ class Grid(BaseModel):
 class StripCells(BaseModel):
     rows: dict[int, dict[int, str]]
 
+    @staticmethod
+    def correction(context: dict) -> str | None:
+        return "with a JSON object of the same form that holds only the cells named here" if context.get("read") else None
+
     @model_validator(mode="after")
     def match_the_ink(self, info: ValidationInfo):
         expected: dict[int, set[int]] = info.context["cells"]
@@ -177,8 +179,10 @@ class StripCells(BaseModel):
         read.clear()
         self.rows = {r: {c: "↓" if t.strip() in ("|", "│", "¦") else t for c, t in row.items()} for r, row in self.rows.items()}
         extra = [f"R{r} C{c}" for r, row in self.rows.items() for c, text in row.items() if text.strip() and c not in expected.get(r, ())]
-        missing = [f"R{r} C{c}" for r, cells in expected.items() for c in sorted(cells) if c not in self.rows.get(r, {})]
-        words = info.context["words"]
+        missing = [f"R{r} C{c}" for r, cells in expected.items() for c in sorted(cells) if c not in self.rows.get(r, {}) and (r, c) not in info.context["tails"]]
+        words, foreign = info.context["words"], []
+        if info.context.get("latin") and info.context.get("attempt") == 1:
+            foreign = [(r, c) for r, row in self.rows.items() for c, text in row.items() if re.search(CYRILLIC, text)]
         arrows = [(r, c) for r, row in self.rows.items() for c, text in row.items() if text.strip() in ("", *SAME_AS_ABOVE) and (r, c) in words]
         if info.context.get("last_attempt"):
             for r, c in arrows:
@@ -186,16 +190,26 @@ class StripCells(BaseModel):
             self.rows = {r: {c: t for c, t in row.items() if c in expected.get(r, ())} for r, row in self.rows.items()}
         elif extra:
             raise ValueError(f"these cells are empty in the image, the text stands in another cell: {', '.join(extra[:12])}")
-        elif arrows or missing:
-            read.update({r: {c: t for c, t in row.items() if (r, c) not in arrows} for r, row in self.rows.items()})
-        if info.context.get("last_attempt") or not (extra or arrows or missing):
+        elif arrows or missing or foreign:
+            read.update({r: {c: t for c, t in row.items() if (r, c) not in arrows and (r, c) not in foreign} for r, row in self.rows.items()})
+        if info.context.get("last_attempt") or not (extra or arrows or missing or foreign):
             return self
+        if foreign:
+            places = ", ".join(f"R{r} C{c}" for r, c in foreign)
+            raise ValueError(f"this document is written in Latin letters only, read these cells again: {places}" + f"; also missing: {', '.join(missing)}" * bool(missing))
         if arrows:
             places = ", ".join([*(f"R{r} C{c}" for r, c in arrows), *missing])
             raise ValueError(f"these cells hold a word, they are not empty and not an arrow: {places}")
         if missing:
             raise ValueError(f"these cells hold writing but are missing from the answer: {', '.join(missing)}")
         return self
+
+
+Text = Annotated[str, BeforeValidator(lambda value: "" if value is None else " ".join(str(value).split()))]
+
+
+class CloseUps(BaseModel):
+    words: dict[int, Text]
 
 
 class Header(BaseModel):
@@ -234,7 +248,6 @@ class Split(BaseModel):
         return self
 
 
-Text = Annotated[str, BeforeValidator(lambda value: "" if value is None else " ".join(str(value).split()))]
 
 
 class WrittenDate(BaseModel):
@@ -325,6 +338,77 @@ class FoundSeveral(BaseModel):
     found: list[FoundOne]
 
 
+KINDS = {
+    "oocyte": {"oocytes", "egg", "eggs", "ovum", "ova"},
+    "embryo": {"embryos", "zygote", "zygotes", "blastocyst", "blastocysts"},
+    "sperm": {"semen", "spermatozoa"},
+    "fetus": {"fetuses", "foetus", "foetuses", "fetal", "products of conception"},
+}
+
+
+def kind_of(value):
+    word = value.strip().casefold() if isinstance(value, str) else value
+    return next((kind for kind, others in KINDS.items() if word in others), word)
+
+
+Kind = Annotated[Literal[tuple(KINDS)], BeforeValidator(kind_of)]
+
+
+class Listed(BaseModel):
+    kind: Kind
+    label: Text = ""
+    patient: int | None = None
+
+
+class ListedSpecimens(BaseModel):
+    pages: dict[int, list[Listed]]
+
+    @model_validator(mode="after")
+    def every_page(self, info: ValidationInfo):
+        missing = sorted(info.context["pages"] - set(self.pages))
+        if missing and not info.context.get("last_attempt"):
+            raise ValueError(f"pages {missing} are missing from the answer: give [] for a page that shows no specimen")
+        self.pages = {page: found for page, found in self.pages.items() if page in info.context["pages"]}
+        return self
+
+
+class FoundSpecimen(FoundFields):
+    number: int
+    skip: bool = False
+    kind: Kind | None = None
+    patient: int | None = None
+    page: int | None = None
+    fields: dict[int, FieldValue | None] = {}
+
+    @model_validator(mode="after")
+    def stand_in_the_document(self, info: ValidationInfo):
+        self.fields = {} if self.skip else checked_fields(self.fields, info.context)
+        return self
+
+    @model_validator(mode="after")
+    def patient_and_page_exist(self, info: ValidationInfo):
+        count, last_attempt = info.context["patients"], info.context.get("last_attempt")
+        if self.patient is not None and not 1 <= self.patient <= count:
+            if count and not last_attempt:
+                raise ValueError(f'"patient" must be a number from 1 to {count}, or null')
+            self.patient = None
+        if self.page not in info.context["pages"]:
+            self.page = None
+        return self
+
+
+class FoundSpecimens(BaseModel):
+    found: list[FoundSpecimen]
+
+    @model_validator(mode="after")
+    def every_number(self, info: ValidationInfo):
+        numbers, given = info.context["numbers"], [one.number for one in self.found]
+        if sorted(given) != numbers and not info.context.get("last_attempt"):
+            raise ValueError(f'"found" must have exactly one entry for each of the numbers {numbers}, it has {given}')
+        self.found = [one for n, one in enumerate(self.found) if one.number in numbers and one.number not in given[:n]]
+        return self
+
+
 class TextPart(BaseModel):
     type: Literal["text"]
     text: str
@@ -410,8 +494,16 @@ Exactly these cells hold writing, so give all of them and no others:
 
 - Text that crosses a line of the table belongs to the cell where most of it stands.
 - If a cell holds only a drawn line or arrow that repeats another value, write "↓" for a vertical one (also if it ends in an arrowhead or a short crossbar, like ⊥) and "→" for a horizontal one. If it holds only specks, or the end of a word from the next cell, write "".
-{{subject}}- Column names can be written vertically. The same handwritten word often returns in a column: read it from the clearest example.
+{{tails}}{{subject}}- Column names can be written vertically. The same handwritten word often returns in a column: read it from the clearest example.
 {{context}}
+{RULES}"""
+
+READ_CLOSE_UPS = f"""The image shows single cells of a handwritten table, enlarged, each with a red number on its left. Read the word in each cell and reply with JSON in this form:
+{{{{"words": {{{{"1": "...", "2": "..."}}}}}}}}
+
+These words stand in other cells of the same column, the cell may hold one of them or another word:
+{{others}}
+
 {RULES}"""
 
 FIND_HEADER = """These are the first rows of a table, with row numbers R and column numbers C:
@@ -486,151 +578,58 @@ ABOUT_PATIENTS = """Find out which patient this document is about, or which pati
   - Forms of different patients: one entry for each patient.
   Never mix their data: a value belongs to the patient whose row or form it stands in. One patient who is written in different ways is one entry."""
 
+ABOUT_SPECIMENS = """This is about the biological specimens the document describes. There are four kinds:
+- "oocyte": egg cells, also aspirated, mature (MII), immature (MI, GV) or frozen ones.
+- "embryo": fertilized eggs of any age: zygotes (2PN), cleaving embryos, morulas, blastocysts.
+- "sperm": semen and sperm samples, also from a partner, a donor or a biopsy.
+- "fetus": a fetus in a pregnancy, or its tissue.
+
+What counts as one specimen:
+- A specimen with its own row, number, label or description. In a table with a specimen in each row every row is one, to the last one, also if it was discarded or stopped growing.
+- Specimens that are only described together ("12 oocytes retrieved") are one, as a whole group, if the document does not list them one by one anywhere.
+- A row that follows one egg cell until it becomes an embryo is one: "embryo" if it was fertilized, otherwise "oocyte".
+- A plan, a wish, a general explanation, an instruction, a control sample without cells, or a printed option or an empty row or form without values is none."""
+
+WHICH_PATIENT = """The document is about these patients:
+{patients}
+"patient" is the number of the patient whose treatment the specimen belongs to: the one in the same row, on the same form or named above. Sperm of a partner or donor belongs to the patient who is treated with it. Give null if the document does not show it."""
+
+LIST_SPECIMENS = """{about}
+
+List them page by page. Go through each page from top to bottom and through each table row by row, and write down every specimen the page shows, even if another page shows it too. Leave out only counts and totals ("16 oocytes", "# MII 12", "4 frozen") of egg cells or embryos that a table or list on any page shows one by one.
+
+Reply with the JSON object only, all on one line, with an entry for every page ({pages}), [] if a page shows none:
+{reply}
+
+- "label": the number or code of the specimen exactly as it is written there, null if it has none."""
+
+FILL_SPECIMENS = """{about}
+
+These specimens were found, the number comes first:
+{specimens}
+
+Give one entry for each of the numbers {numbers}, and for no other number.
+- Collect what all pages say about the specimen: look at every cell of its rows, also at short marks in the last columns. Never mix data: a value belongs to the specimen whose row or description it stands in.
+- The number or label of the specimen, also a mere line number of its row, is the value of a field that asks for its number, code or label.
+- "kind": correct it if the document shows another one.
+- "page": the page where the specimen is described best.
+- Some numbers may be no specimens of their own. The entry of such a number is {{"number": 1, "skip": true}}:
+  - Another mention of a specimen that has its own number in the list.
+  - A count or total, such as "16 oocytes", "# MII 12" or "4 frozen", of egg cells or embryos that are in the list one by one.
+  - No specimen at all.
+
+{rest}"""
+
+ONLY_REPLY = """Reply with the JSON object only, all on one line:
+{reply}"""
+
 WHICH_CLINIC = """The document holds patients of these clinics:
 {clinics}
 "clinic" is the number of the clinic that treats this patient: the one in the same row, on the same form or in the letterhead above. Give null if the document does not show it."""
 
 
-class Question(TypedDict, total=False):
-    schema: type[BaseModel]
-    context: dict
-    messages: list[dict]
-    attempts: int
-    error: str
-    answer: BaseModel | None
-    tokens: Annotated[list[int], lambda a, b: [x + y for x, y in zip(a or [0, 0], b)]]
-
-
-def no_duplicates(pairs: list[tuple]) -> dict:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        keys = [key for key, _ in pairs]
-        raise ValueError(f"the same key is used twice in one object: {sorted({k for k in keys if keys.count(k) > 1})}")
-    return result
-
-
-def generate(state: Question) -> Question:
-    text, finish, usage = "", None, None
-    stream = client().chat.completions.create(
-        model=model_name(),
-        max_tokens=MAX_TOKENS,
-        temperature=0,
-        reasoning_effort="none",
-        stream=True,
-        stream_options={"include_usage": True},
-        messages=state["messages"],
-    )
-    for chunk in stream:
-        usage = chunk.usage or usage
-        if chunk.choices:
-            text += chunk.choices[0].delta.content or ""
-            finish = chunk.choices[0].finish_reason or finish
-    return {
-        "messages": [*state["messages"], {"role": "assistant", "content": text}],
-        "attempts": state.get("attempts", 0) + 1,
-        "error": "" if finish == "stop" else "the answer was cut off before its end",
-        "tokens": [usage.prompt_tokens, usage.completion_tokens] if usage else [0, 0],
-    }
-
-
-def check(state: Question) -> Question:
-    text = state["messages"][-1]["content"]
-    error = state["error"]
-    context = {**state["context"], "attempt": state["attempts"], "last_attempt": state["attempts"] >= MAX_ATTEMPTS}
-    again = "with the complete corrected JSON object only"
-    if not error:
-        try:
-            data = json.loads(text[text.find("{"):text.rfind("}") + 1], strict=False, object_pairs_hook=no_duplicates)
-            return {"answer": state["schema"].model_validate(data, context=context)}
-        except ValidationError as problem:
-            error = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in problem.errors()[:5])
-            if context.get("read"):
-                again = "with a JSON object of the same form that holds only the cells named here"
-        except ValueError as problem:
-            error = str(problem)
-    retry = {"role": "user", "content": f"This answer is not valid: {error}. Look at the source again and reply {again}."}
-    return {"answer": None, "error": error, "messages": [*state["messages"], retry]}
-
-
-def after_check(state: Question) -> str:
-    return END if state["answer"] is not None or state["attempts"] >= MAX_ATTEMPTS else "generate"
-
-
-_ask = StateGraph(Question)
-_ask.add_node(generate)
-_ask.add_node(check)
-_ask.add_edge(START, "generate")
-_ask.add_edge("generate", "check")
-_ask.add_conditional_edges("check", after_check, ["generate", END])
-ask_graph = _ask.compile(checkpointer=False)
-
-
-class ModelError(Exception):
-    pass
-
-
-def ask(schema: type[BaseModel], prompt: str, *images: np.ndarray, **context):
-    content: list[dict] = []
-    for image in images:
-        jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes()
-        url = "data:image/jpeg;base64," + base64.standard_b64encode(jpeg).decode()
-        content.append({"type": "image_url", "image_url": {"url": url}})
-    content.append({"type": "text", "text": prompt})
-    try:
-        result = ask_graph.invoke(
-            {"schema": schema, "context": context, "messages": [{"role": "user", "content": content}]}
-        )
-    except openai.AuthenticationError as error:
-        raise ModelError("Сервер LLM не прийняв ключ. Перевірте LLM_API_KEY у .env.") from error
-    except openai.APITimeoutError as error:
-        raise ModelError("Сервер LLM не відповів вчасно.") from error
-    except openai.APIConnectionError as error:
-        raise ModelError(f"Немає з'єднання із сервером LLM: {base_url()}") from error
-    except openai.APIError as error:
-        raise ModelError(f"Помилка сервера LLM: {error.message}") from error
-    if result["answer"] is None:
-        raise ModelError(f"Модель {MAX_ATTEMPTS} рази дала некоректну відповідь ({result['error']}).")
-    return result["answer"], result["tokens"]
-
-
-_client: openai.OpenAI | None = None
-
-
-def base_url() -> str:
-    return os.environ.get("LLM_BASE_URL", "").strip()
-
-
-def model_name() -> str:
-    return os.environ.get("LLM_MODEL", "").strip() or "strata"
-
-
-def client() -> openai.OpenAI:
-    global _client
-    if _client is None:
-        certificate = os.environ.get("LLM_CA_CERT", "").strip()
-        verify = ssl.create_default_context(cafile=ROOT / certificate) if certificate else True
-        _client = openai.OpenAI(
-            base_url=base_url(),
-            api_key=os.environ.get("LLM_API_KEY", "").strip() or "none",
-            http_client=openai.DefaultHttpxClient(verify=verify),
-        )
-    return _client
-
-
-def load() -> int | None:
-    try:
-        status = client().with_options(timeout=5, max_retries=0).get("/status", cast_to=object)
-        return status["activity"]["in_flight"]
-    except (openai.OpenAIError, KeyError, TypeError):
-        return None
-
-
 Render = Callable[[int, Box], np.ndarray]
 Sheet = tuple[int, int]
-
-
-def merge(old: dict, new: dict) -> dict:
-    return {key: value for key, value in {**(old or {}), **new}.items() if value is not None}
 
 
 @dataclass
@@ -789,12 +788,19 @@ def read_table(job: Job) -> State:
     return {"tables": {(page, part, index): grid}}
 
 
+def others_in_column(texts: dict[tuple[int, int], str], place: tuple[int, int]) -> list[str]:
+    row, column = place
+    words = {squash(text): text for (r, c), text in sorted(texts.items()) if c == column and r != row and "illegible" not in text and squash(text)}
+    return list(words.values())
+
+
 def read_ruled(image: np.ndarray, lines: ruling.Ruling, title: str, document: str) -> tuple[Grid, list[int]]:
     count = lines.shape[1]
     whole = {r for (r, c), span in lines.spans.items() if span == count}
     marks = {(r, c): mark for (r, c), mark in lines.marks.items() if r not in whole}
     lines.marks = marks
-    words = {(r + 1, c + 1) for r, c in lines.words}
+    tails = {(r + 1, c + 1) for r, c in lines.tails}
+    words = {(r + 1, c + 1) for r, c in lines.words} - tails
     texts = {place: mark for place, mark in marks.items() if mark != ruling.INK}
     total = [0, 0]
     subject = f'- The document is "{document}". This only helps to recognise a word: the letters must match the image. Never add, complete or replace words; copy dates, numbers and initials character by character. Do not mix alphabets inside a word.\n' if document else ""
@@ -810,13 +816,20 @@ def read_ruled(image: np.ndarray, lines: ruling.Ruling, title: str, document: st
         cells = {r + 1: {c + 1 for c in range(count) if marks.get((r, c)) == ruling.INK} for r in strip.rows}
         cells = {r: columns for r, columns in cells.items() if columns}
         if cells:
-            listed = "\n".join(f"R{r}: " + ", ".join(f"C{c}" for c in sorted(columns)) for r, columns in cells.items())
-            context = f"- Rows above, already read, show what the columns mean (they may contain mistakes):\n{show(known[:8])}\n" if known else ""
-            answer, tokens = ask(StripCells, READ_STRIP.format(title=title, cells=listed, context=context, subject=subject), strip.image, cells=cells, words=words, read={})
-            total = [a + b for a, b in zip(total, tokens)]
+            listed = "\n".join(f"R{r}: " + ", ".join(f"C{c}" for c in sorted(columns) if (r, c) not in tails) for r, columns in cells.items())
+            above = known if len(known) <= 12 else known[:8] + known[-4:]
+            context = f"- Rows above, already read, show what the columns mean (they may contain mistakes):\n{show(above)}\n" if known else ""
+            touching = ", ".join(f"R{r} C{c}" for r, c in sorted(tails) if r - 1 in strip.rows)
+            note = f'- In these cells stands only the end of the word that begins in the cell on the left, write the whole word there: {touching}. Give such a cell only if it surely holds a separate word of its own.\n' if touching else ""
+            letters = "".join(char for text in [document, *texts.values()] for char in text if char.isalpha())
+            latin = len(letters) >= 40 and not re.search(CYRILLIC, letters)
+            answer, tokens = ask(StripCells, READ_STRIP.format(title=title, cells=listed, context=context, subject=subject, tails=note), strip.image, cells=cells, words=words, read={}, latin=latin, tails=tails)
+            total = add_tokens(total, tokens)
             for r, row in answer.rows.items():
                 for c, text in row.items():
                     text = " ".join(text.split())
+                    if (r - 1, c - 1) in lines.tails and text and text in (row.get(c - 1, "").strip(), row.get(c + 1, "").strip()):
+                        text = ""
                     if text in ARROW_ENDS and texts.get((r - 2, c - 1)) in SAME_AS_ABOVE:
                         text = ruling.DOWN
                     if text in SAME_AS_ABOVE and not texts.get((r - 2, c - 1)):
@@ -824,12 +837,23 @@ def read_ruled(image: np.ndarray, lines: ruling.Ruling, title: str, document: st
                     texts[r - 1, c - 1] = text
         known += strip.rows
 
+    copied = {place: others for place in sorted(ruling.sources(lines)) if len(others := others_in_column(texts, place)) > 1}
+    if copied:
+        listed = "\n".join(f"{n}. {', '.join(others)}" for n, others in enumerate(copied.values(), 1))
+        try:
+            answer, tokens = ask(CloseUps, READ_CLOSE_UPS.format(others=listed), ruling.close_ups(image, lines, list(copied)))
+        except ModelError:
+            answer, tokens = CloseUps(words={}), [0, 0]
+        total = add_tokens(total, tokens)
+        for n, (place, others) in enumerate(copied.items(), 1):
+            texts[place] = next((word for word in others if squash(word) and squash(word) == squash(answer.words.get(n, ""))), texts.get(place, ""))
+
     filled = [r for r in range(lines.shape[0]) if any(texts.get((r, c)) for c in range(count))]
     if not filled:
         return Grid(columns=[""] * count, rows=[]), total
     first = filled[:10]
     answer, tokens = ask(Header, FIND_HEADER.format(rows=show(first)), rows=[r + 1 for r in first])
-    total = [a + b for a, b in zip(total, tokens)]
+    total = add_tokens(total, tokens)
     header = sorted({r - 1 for r in answer.header_rows})
     names = [[] for _ in range(count)]
     for r in header:
@@ -953,6 +977,9 @@ def merged(field: Wanted, known: FieldValue, found: FieldValue) -> None:
 class Found:
     values: list[FieldValue]
     clinic: int | None = None
+    patient: int | None = None
+    kind: str | None = None
+    page: int | None = None
 
 
 def add(found: list[Found], new: list[Found], fields: list[Wanted]) -> None:
@@ -975,15 +1002,112 @@ def add(found: list[Found], new: list[Found], fields: list[Wanted]) -> None:
         same.clinic = one.clinic if same.clinic is None else same.clinic
 
 
+def listing(fields: list[Wanted]) -> str:
+    marks = {name: f" [{name}]" for name in ("date", *NUMBERS)}
+    return "\n".join(
+        f"{n}. {field.name}" + (f" ({field.hint})" if field.hint else "") + marks.get(field.type, "") + (" [several]" if field.multiple else "")
+        for n, field in enumerate(fields, 1)
+    )
+
+
+def same_specimen(fields: list[Wanted], new: Found, known: Found) -> bool:
+    if new.kind != known.kind or None not in (new.patient, known.patient) and new.patient != known.patient:
+        return False
+    a, b = ([{squash(one) for one in value.value} for value in found.values] for found in (new, known))
+    marks = [(x, y) for field, x, y in zip(fields, a, b) if field.role == "identify" and x and y]
+    return all(x & y for x, y in marks) if marks else any(a) and a == b
+
+
+@dataclass
+class Candidate:
+    kind: str
+    label: str
+    patient: int | None
+    pages: list[int]
+
+
+def same_label(label: str) -> str:
+    return squash(label).lstrip("0")
+
+
+def candidates(pages: dict[int, list[Listed]]) -> list[Candidate]:
+    result: list[Candidate] = []
+    for page, listed in sorted(pages.items()):
+        earlier = list(result)
+        for one in listed:
+            label, egg = same_label(one.label), one.kind in ("oocyte", "embryo")
+            same = next((
+                old for old in (result if label else earlier)
+                if same_label(old.label) == label and (old.kind == one.kind or label and egg and old.kind in ("oocyte", "embryo"))
+                and (None in (old.patient, one.patient) or old.patient == one.patient)
+            ), None)
+            if same is None:
+                result.append(Candidate(one.kind, one.label, one.patient, [page]))
+                continue
+            if same in earlier:
+                earlier.remove(same)
+            same.pages += [page] * (page not in same.pages)
+            same.label = max(same.label, one.label, key=len)
+            same.kind = "embryo" if same.kind != one.kind else same.kind
+            same.patient = one.patient if same.patient is None else same.patient
+    return result
+
+
+def find_specimens(title: str, sheets: list[SheetText], fields: list[Wanted], patients: list[str]) -> tuple[list[Found], list[int]]:
+    choice, total, result = len(patients) > 1, [0, 0], []
+    about = ABOUT_SPECIMENS
+    if choice:
+        about += "\n\n" + WHICH_PATIENT.format(patients="\n".join(f"{n}. {name or '(no name)'}" for n, name in enumerate(patients, 1)))
+    whose = '"patient": 1, ' * choice
+    for text in text_portions(sheets):
+        pages = {int(page) for page in re.findall(r"^\[page (\d+)\]$", text, re.M)}
+        source = DOCUMENT.format(title=title, text=text)
+        reply = '{"pages": {"' + str(min(pages)) + '": [{"kind": "embryo", ' + whose + '"label": "..."}]}}'
+        listed, tokens = ask(ListedSpecimens, source + LIST_SPECIMENS.format(about=about, pages=", ".join(map(str, sorted(pages))), reply=reply), pages=pages)
+        total = add_tokens(total, tokens)
+        known = candidates(listed.pages)
+        names = "\n".join(f"{n}. {one.kind} {one.label or '(no label)'}, page {', '.join(map(str, one.pages))}" for n, one in enumerate(known, 1))
+        reply = '{"found": [{"number": 1, "kind": "embryo", ' + whose + '"page": 1' + ', "fields": {"1": {"value": "...", "page": 1}, "2": null}' * bool(fields) + "}]}"
+        rest = FIND_FIELDS.format(about="", fields=listing(fields), reply=reply).lstrip() if fields else ONLY_REPLY.format(reply=reply)
+        earlier = list(result)
+        for start in range(0, len(known), SPECIMENS_AT_ONCE):
+            numbers = list(range(start + 1, min(start + SPECIMENS_AT_ONCE, len(known)) + 1))
+            answer, tokens = ask(
+                FoundSpecimens, source + FILL_SPECIMENS.format(about=about, specimens=names, numbers=", ".join(map(str, numbers)), rest=rest),
+                text=f"{title}\n{text}", wanted=fields, pages=pages, patients=len(patients) if choice else 0, numbers=numbers,
+            )
+            total = add_tokens(total, tokens)
+            given = {one.number: one for one in answer.found}
+            for n in numbers:
+                candidate = known[n - 1]
+                one = given.get(n) or FoundSpecimen.model_construct(number=n, skip=False, kind=None, patient=None, page=None, fields={k: FieldValue() for k in range(1, len(fields) + 1)})
+                if one.skip:
+                    continue
+                patient = one.patient or candidate.patient
+                patient = patient - 1 if choice and patient and patient <= len(patients) else None
+                new = Found([one.fields[n] for n in sorted(one.fields)], None, patient, one.kind or candidate.kind, one.page or candidate.pages[0])
+                single = any(other.label and other.kind in ("oocyte", "embryo") and other.patient == candidate.patient for other in known)
+                if fields and single and not candidate.label and new.kind in ("oocyte", "embryo") and not any(value.value for value in new.values):
+                    continue
+                same = next((old for old in earlier if same_specimen(fields, new, old)), None)
+                if same is None:
+                    result.append(new)
+                    continue
+                earlier.remove(same)
+                for field, old, value in zip(fields, same.values, new.values):
+                    merged(field, old, value)
+                same.patient = new.patient if same.patient is None else same.patient
+    if len(patients) == 1:
+        for one in result:
+            one.patient = 0
+    return result, total
+
+
 def find_fields(owner: str, title: str, sheets: list[SheetText], fields: list[Wanted], clinics: list[str]) -> tuple[list[Found], list[int]]:
     empty, total = Found([FieldValue() for _ in fields]), [0, 0]
     if not fields:
         return [empty], total
-    marks = {name: f" [{name}]" for name in ("date", *NUMBERS)}
-    listed = "\n".join(
-        f"{n}. {field.name}" + (f" ({field.hint})" if field.hint else "") + marks.get(field.type, "") + (" [several]" if field.multiple else "")
-        for n, field in enumerate(fields, 1)
-    )
+    listed = listing(fields)
     choice = owner == "patient" and len(clinics) > 1
     if owner == "patient":
         named = " or ".join(f'"{name}"' for name in clinics if name)
@@ -999,7 +1123,7 @@ def find_fields(owner: str, title: str, sheets: list[SheetText], fields: list[Wa
         answer, tokens = ask(
             schema, question, text=f"{title}\n{text}", wanted=fields, pages={sheet.page for sheet in sheets}, clinics=len(clinics) if choice else 0
         )
-        total = [a + b for a, b in zip(total, tokens)]
+        total = add_tokens(total, tokens)
         if owner == "document":
             for field, known, n in zip(fields, empty.values, sorted(answer.fields)):
                 merged(field, known, answer.fields[n])
@@ -1016,14 +1140,15 @@ class Extraction(TypedDict, total=False):
     title: str
     sheets: list[SheetText]
     fields: list[Wanted]
-    step: Literal["clinic", "patient"]
+    step: Literal["clinic", "patient", "specimen"]
     clinics: list[str]
+    patients: list[str]
     found: Annotated[dict[str, list[dict]], merge]
 
 
 def plain(fields: list[Wanted], found: Found) -> dict:
     return {
-        "clinic": found.clinic,
+        "clinic": found.clinic, "patient": found.patient, "kind": found.kind, "page": found.page,
         "fields": [
             {
                 "id": field.id, "name": field.name, "type": field.type, "identify": field.role == "identify", "multiple": field.multiple, "page": value.page,
@@ -1038,7 +1163,10 @@ def find_owner(state: Extraction, owner: str) -> Extraction:
     write = get_stream_writer()
     fields = [field for field in state["fields"] if field.owner == owner]
     write({"type": "finding", "owner": owner})
-    found, tokens = find_fields(owner, state["title"], state["sheets"], fields, state["clinics"])
+    if owner == "specimen":
+        found, tokens = find_specimens(state["title"], state["sheets"], fields, state["patients"])
+    else:
+        found, tokens = find_fields(owner, state["title"], state["sheets"], fields, state["clinics"])
     entries = [plain(fields, one) for one in found]
     write({"type": "fields", "owner": owner, "entries": entries, "tokens": tokens})
     return {"found": {owner: entries}}
@@ -1052,6 +1180,10 @@ def find_patient(state: Extraction) -> Extraction:
     return find_owner(state, "patient")
 
 
+def find_specimen(state: Extraction) -> Extraction:
+    return find_owner(state, "specimen")
+
+
 def find_document(state: Extraction) -> Extraction:
     return find_owner(state, "document")
 
@@ -1060,8 +1192,10 @@ _extract = StateGraph(Extraction)
 _extract.add_node(find_clinic)
 _extract.add_node(find_patient)
 _extract.add_node(find_document)
-_extract.add_conditional_edges(START, lambda state: f"find_{state['step']}", ["find_clinic", "find_patient"])
+_extract.add_node(find_specimen)
+_extract.add_conditional_edges(START, lambda state: f"find_{state['step']}", ["find_clinic", "find_patient", "find_specimen"])
 _extract.add_edge("find_clinic", END)
+_extract.add_edge("find_specimen", END)
 _extract.add_edge("find_patient", "find_document")
 _extract.add_edge("find_document", END)
 extract_graph = _extract.compile(checkpointer=False)

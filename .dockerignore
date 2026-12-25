@@ -3,3 +3,5 @@
 !schema.sql
 !requirements.txt
 !static/
+!core/
+**/__pycache__

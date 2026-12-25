@@ -68,17 +68,19 @@ small { display: block; color: var(--muted); font-weight: 400; }
 <script src="/static/patients.js"></script>
 <script>
 const $ = id => document.getElementById(id);
-const OWNERS = { document: "Документ", clinic: "Клініка", patient: "Пацієнт" };
+const OWNERS = { document: "Документ", clinic: "Клініка", patient: "Пацієнт", specimen: "Спецімен" };
 const WHEN = {
   document: "Шукаються після Approve, останніми.",
   clinic: "Шукаються після Approve, першими.",
   patient: "Шукаються після Approve, після клініки.",
+  specimen: "Шукаються після пацієнта, окремо для кожної яйцеклітини, ембріона, сперми та плода. Вид спецімена система визначає сама.",
 };
 const TYPES = {
   varchar: "будь-який текст", integer: "ціле число, без одиниць", decimal: "дробове число, без одиниць", date: "дата",
   phone: "телефон: +38 (067) 111-22-33 і 0671112233 вважаються однаковими", email: "електронна адреса",
 };
 const markOf = (owner, type) => owner === "clinic" ? "Впізнавати клініку за цим полем" : owner === "patient" ? "Впізнавати пацієнта за цим полем"
+  : owner === "specimen" ? "За цим полем відрізняти спецімени (номер, код)"
   : type === "date" ? "За цією датою видно, який документ новіший" : "";
 let editing = null;
 

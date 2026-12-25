@@ -17,6 +17,10 @@ async function api(url, body) {
   return result;
 }
 
+const KINDS = {
+  oocyte: ["Яйцеклітина", "Яйцеклітини"], embryo: ["Ембріон", "Ембріони"], sperm: ["Сперма", "Сперма"], fetus: ["Плід", "Плід"],
+};
+
 const born = patient => patient.about ? `, ${patient.about}` : "";
 
 const inClinics = patient => patient.clinics?.length ? `, клініка: ${patient.clinics.map(clinic => clinic.name).join(", ")}` : "";
@@ -39,6 +43,11 @@ function patientCard(record, changed) {
   if (record.changes?.length) {
     card.append(make("ul", "", ...record.changes.map(change =>
       make("li", "", `${change.name}: `, change.old ? make("s", "", change.old) : null, change.old ? " → " : "", make("b", "", change.new), change.old ? "" : " (додано)"))));
+  }
+  if (record.specimens?.length) {
+    card.append(make("div", "muted", "Спецімени:"), make("ul", "", ...record.specimens.map(one => make("li", "",
+      make("b", "", KINDS[one.kind][0]), one.fields.length ? `: ${one.fields.map(field => `${field.name}: ${field.value}`).join("; ")}` : "",
+      make("span", "muted", `${one.page ? `, стор. ${one.page}` : ""}${one.loose ? ", пацієнта не вибрано" : ""}`)))));
   }
   if (!record.patient && record.facts.length) {
     card.append(make("div", "muted", "У документі: " + record.facts.map(fact => `${fact.name}: ${fact.value}`).join("; ")));

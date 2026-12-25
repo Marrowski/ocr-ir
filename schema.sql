@@ -1,10 +1,44 @@
 CREATE SCHEMA IF NOT EXISTS workflow;
 
+CREATE TABLE IF NOT EXISTS workflow.jobs (
+    upload    text PRIMARY KEY,
+    run       text NOT NULL,
+    state     text NOT NULL CHECK (state IN ('queued', 'running', 'correcting')),
+    step      text,
+    timed     boolean NOT NULL DEFAULT false,
+    moved     boolean NOT NULL DEFAULT false,
+    attempts  integer NOT NULL DEFAULT 0,
+    started   double precision,
+    sent      double precision NOT NULL,
+    tokens    jsonb,
+    times     jsonb,
+    body      jsonb
+);
+
+CREATE TABLE IF NOT EXISTS workflow.events (
+    id      bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    upload  text NOT NULL,
+    run     text NOT NULL,
+    kind    text NOT NULL,
+    line    text NOT NULL,
+    at      timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS events_run ON workflow.events (run, id);
+
+CREATE TABLE IF NOT EXISTS workflow.turns (
+    place      bigint GENERATED ALWAYS AS IDENTITY,
+    upload     text PRIMARY KEY,
+    file_hash  text NOT NULL,
+    step       text NOT NULL,
+    people     jsonb NOT NULL,
+    waiting    boolean NOT NULL DEFAULT false
+);
+
 CREATE TABLE IF NOT EXISTS fields (
     id          integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     name        text NOT NULL,
     hint        text NOT NULL DEFAULT '',
-    owner       text NOT NULL CHECK (owner IN ('document', 'clinic', 'patient')),
+    owner       text NOT NULL CHECK (owner IN ('document', 'clinic', 'patient', 'specimen')),
     type        text NOT NULL CHECK (type IN ('varchar', 'integer', 'decimal', 'date', 'phone', 'email')),
     role        text NOT NULL DEFAULT '' CHECK (role IN ('', 'identify', 'newest')),
     multiple    boolean NOT NULL DEFAULT false,
@@ -35,6 +69,9 @@ CREATE TABLE IF NOT EXISTS documents (
     UNIQUE (file_hash, first_sheet, last_sheet)
 );
 
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS upload text;
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS saved_at timestamptz NOT NULL DEFAULT now();
+
 CREATE TABLE IF NOT EXISTS mentions (
     id           integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     document_id  integer NOT NULL REFERENCES documents ON DELETE CASCADE,
@@ -44,6 +81,31 @@ CREATE TABLE IF NOT EXISTS mentions (
     status       text CHECK (status IN ('matched', 'created', 'review', 'unidentified', 'confirmed')),
     CHECK (owner = 'patient' AND status IS NOT NULL OR owner = 'clinic' AND patient_id IS NULL AND status IS NULL)
 );
+ALTER TABLE mentions ADD COLUMN IF NOT EXISTS parent_id integer REFERENCES mentions ON DELETE CASCADE;
+ALTER TABLE mentions ADD COLUMN IF NOT EXISTS kind text;
+ALTER TABLE mentions ADD COLUMN IF NOT EXISTS page integer;
+
+CREATE TABLE IF NOT EXISTS specimens (
+    id          integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE mentions ADD COLUMN IF NOT EXISTS specimen_id integer REFERENCES specimens;
+CREATE INDEX IF NOT EXISTS mentions_specimen ON mentions (specimen_id);
+CREATE INDEX IF NOT EXISTS mentions_parent ON mentions (parent_id);
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_constraint WHERE conname = 'mentions_kind_check' AND conrelid = 'mentions'::regclass) THEN
+        ALTER TABLE fields DROP CONSTRAINT fields_owner_check;
+        ALTER TABLE fields ADD CONSTRAINT fields_owner_check CHECK (owner IN ('document', 'clinic', 'patient', 'specimen'));
+        ALTER TABLE mentions DROP CONSTRAINT mentions_owner_check, DROP CONSTRAINT mentions_check;
+        ALTER TABLE mentions ADD CONSTRAINT mentions_owner_check CHECK (owner IN ('clinic', 'patient', 'specimen'));
+        ALTER TABLE mentions ADD CONSTRAINT mentions_check CHECK ((owner = 'patient') = (status IS NOT NULL) AND (owner = 'patient' OR patient_id IS NULL));
+        ALTER TABLE mentions ADD CONSTRAINT mentions_kind_check CHECK (
+            (owner = 'specimen') = (kind IS NOT NULL) AND (kind IS NULL OR kind IN ('oocyte', 'embryo', 'sperm', 'fetus')) AND (owner = 'specimen' OR parent_id IS NULL)
+        );
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS mentions_document ON mentions (document_id);
 CREATE INDEX IF NOT EXISTS mentions_patient ON mentions (patient_id);
 CREATE INDEX IF NOT EXISTS mentions_clinic ON mentions (clinic_id);

@@ -34,7 +34,7 @@ def flow() -> workflow.Workflow:
                 raise workflow.Refused("Базу даних не підключено: впишіть DATABASE_URL у .env і перезапустіть застосунок.")
             db.prepare()
             kwargs = {"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row, "options": "-c search_path=workflow", "connect_timeout": 5}
-            pool = ConnectionPool(db.url(), min_size=1, max_size=4, open=False, timeout=6, kwargs=kwargs, check=ConnectionPool.check_connection)
+            pool = ConnectionPool(db.url(), min_size=1, max_size=10, open=False, timeout=6, kwargs=kwargs, check=ConnectionPool.check_connection)
             try:
                 pool.open(wait=True, timeout=6)
                 saver = PostgresSaver(pool, serde=workflow.serializer())
@@ -45,6 +45,13 @@ def flow() -> workflow.Workflow:
                 raise
             _ready[process] = workflow.Workflow(saver), pool
         return _ready[process][0]
+
+
+@contextmanager
+def connection() -> Iterator[psycopg.Connection]:
+    flow()
+    with _ready[os.getpid()][1].connection() as found:
+        yield found
 
 
 def close() -> None:

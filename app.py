@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -10,7 +11,6 @@ from typing import Annotated, Literal
 
 import psycopg
 import pypdfium2 as pdfium
-import redis
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -18,7 +18,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 from kombu.exceptions import OperationalError
 from PIL import Image, UnidentifiedImageError
-from pydantic import BaseModel, StringConstraints, model_validator
+from pydantic import BaseModel, StringConstraints, create_model, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import db
@@ -27,7 +27,9 @@ import jobs
 import pipeline
 import storage
 import tasks
+import turns
 import workflow
+from core import llm
 from storage import Upload
 
 ROOT = Path(__file__).parent
@@ -71,10 +73,9 @@ async def refused(_, error: workflow.Refused):
     return Response(json.dumps({"detail": str(error)}), 409, media_type="application/json")
 
 
-@app.exception_handler(redis.RedisError)
 @app.exception_handler(OperationalError)
 async def no_queue(*_):
-    return Response(json.dumps({"detail": "Черга задач недоступна: Redis не відповідає."}), 503, media_type="application/json")
+    return Response(json.dumps({"detail": "Черга задач недоступна: RabbitMQ не відповідає."}), 503, media_type="application/json")
 
 
 @app.get("/")
@@ -92,7 +93,9 @@ async def uploaded(request: Request) -> bytes:
 
 
 @app.post("/api/documents")
-def receive(data: Annotated[bytes, Depends(uploaded)], name: str = "document"):
+def receive(data: Annotated[bytes, Depends(uploaded)], name: str = "document", repeat: bool = False):
+    if not repeat and (same := already(data)):
+        return {"id": None, "same": same}
     with jobs.render_lock:
         try:
             upload = Upload.create(name, data)
@@ -103,25 +106,57 @@ def receive(data: Annotated[bytes, Depends(uploaded)], name: str = "document"):
     return {"id": upload.id}
 
 
+def already(data: bytes) -> dict | None:
+    file_hash = hashlib.sha256(data).hexdigest()
+    uploads = [{"id": one.id, "name": one.info["name"], "added": one.touched} for one in storage.everything() if one.info["hash"] == file_hash]
+    saved = db.saved_file(file_hash)
+    return {"uploads": uploads, "saved": saved} if uploads or saved else None
+
+
 def seen(upload: Upload, job: dict) -> dict:
     working = job.get("state") in ("queued", "running")
     try:
         return {"started": True, **engine.flow().view(upload.id, working)}
     except db.NotFound:
         return {
-            "started": False, "pages": upload.pages, "passed": 0, "statuses": {**dict.fromkeys(workflow.STEPS, "pending"), "read": "work" if working else "pending"}, "error": None, "documents": [],
+            "started": False, "pages": upload.pages, "passed": 0, "note": None, "statuses": {**dict.fromkeys(workflow.STEPS, "pending"), workflow.STEPS[0]: "work" if working else "pending"}, "error": None, "documents": [],
             "sheets": [{"page": page, "part": 0, "blocks": None} for page in range(1, upload.pages + 1)],
-            **{key: [] for key in ("clinics", "patients", "fields", "clinic_choices", "patient_choices", "records")},
+            **{key: [] for key in workflow.RESULTS},
         }
+
+
+def named(uploads: list[str]) -> list[dict]:
+    result = []
+    for number in uploads:
+        try:
+            result.append({"id": number, "name": Upload(number).info["name"]})
+        except storage.Missing:
+            continue
+    return result
+
+
+def known_as(entry: dict) -> str:
+    marks = [field for field in entry["fields"] if field["identify"] and field["value"].strip()]
+    names = " ".join(field["value"].strip() for field in marks if field["type"] == "varchar")
+    return ", ".join(text for text in (names, *(field["value"].strip() for field in marks if field["type"] == "date")) if text)
 
 
 @app.get("/api/documents")
 def list_documents():
-    result = []
-    for upload in storage.everything():
-        state = seen(upload, jobs.current(upload.id))
+    result, uploads = [], storage.everything()
+    savers = db.savers([upload.info["hash"] for upload in uploads])
+    ahead = turns.ahead()
+    for upload in uploads:
+        job = jobs.current(upload.id)
+        state = seen(upload, job)
         step = workflow.STEPS[state["passed"]] if state["passed"] < len(workflow.STEPS) else None
-        result.append({"id": upload.id, "name": upload.info["name"], "pages": upload.pages, "touched": upload.touched, "step": step, "status": state["statuses"].get(step, "done")})
+        owners = savers.get(upload.info["hash"], {None})
+        people = [known_as(entry) for found in state["patients"] for entry in found]
+        result.append({
+            "id": upload.id, "name": upload.info["name"], "pages": upload.pages, "read": sum(bool(sheet["blocks"]) for sheet in state["sheets"]), "touched": upload.touched,
+            "passed": state["passed"], "step": step, "status": state["statuses"].get(step, "done"), "queued": job.get("state") == "queued",
+            "ahead": named(ahead.get(upload.id, [])), "replaced": step is None and not owners & {upload.id, None}, "problem": state["error"] or state["note"], "patients": [name for name in people if name],
+        })
     return result
 
 
@@ -133,9 +168,10 @@ def one_document(upload_id: str):
     if state["records"] and state["passed"] == len(workflow.STEPS):
         state["records"] = db.refreshed(state["records"])
     working = job.get("state") in ("queued", "running")
+    ahead = named(turns.ahead().get(upload_id, [])) if "waiting" in state["statuses"].values() else []
     return {
-        **state, "id": upload.id, "name": upload.info["name"], "tokens": upload.info["tokens"], "times": upload.info["times"],
-        "model": pipeline.model_name(), "running": job["step"] if working else None, "queued": job.get("state") == "queued",
+        **state, "ahead": ahead, "id": upload.id, "name": upload.info["name"], "tokens": upload.info["tokens"], "times": upload.info["times"],
+        "model": llm.model_name(), "running": job["step"] if working else None, "queued": job.get("state") == "queued",
     }
 
 
@@ -144,16 +180,12 @@ def events(upload_id: str):
     return streamed(jobs.follow(upload_id, jobs.current(upload_id).get("run", "")))
 
 
-class Values(BaseModel):
-    step: Literal["read", "clinic", "patient", "clinic_match", "patient_match"]
-    sheets: list | None = None
-    clinics: list | None = None
-    patients: list | None = None
-    fields: list | None = None
-    choices: list | None = None
-
+class Corrections(BaseModel):
     def values(self) -> dict:
-        return {key: value for key in ("sheets", "clinics", "patients", "fields", "choices") if (value := getattr(self, key)) is not None}
+        return {key: value for key in workflow.ACCEPTED if (value := getattr(self, key)) is not None}
+
+
+Values = create_model("Values", __base__=Corrections, step=(Literal[workflow.STEPS], ...), **{key: (list | bool | None, None) for key in workflow.ACCEPTED})
 
 
 class Action(Values):
@@ -164,7 +196,7 @@ class Action(Values):
 @app.post("/api/documents/{upload_id}/run")
 def run(upload_id: str, body: Action):
     upload, number = Upload(upload_id), uuid.uuid4().hex
-    if not pipeline.base_url():
+    if not llm.base_url():
         raise HTTPException(503, "Не вказано сервер LLM: впишіть LLM_BASE_URL у .env і перезапустіть застосунок.")
     engine.flow()
     jobs.enqueue(upload, number, {"action": body.action, "step": body.step, "redo": body.redo, "values": body.values()}, tasks.send)
@@ -179,6 +211,7 @@ def correct(upload_id: str, body: Values):
             pass
         flow.tidy(upload_id)
         upload.update(finished=False)
+    tasks.wake()
     return {}
 
 
@@ -198,8 +231,8 @@ def delete(upload_id: str, _: dict):
     upload = Upload(upload_id)
     stopped(upload_id)
     with jobs.correcting(upload_id, uuid.uuid4().hex), jobs.render_lock:
-        engine.flow().forget(upload_id)
-        upload.remove()
+        jobs.forget(upload)
+    tasks.wake()
     return {}
 
 
@@ -232,7 +265,7 @@ def separate(upload_id: str, first: int, last: int):
 
 @app.get("/api/queue")
 def queue():
-    return {"requests": pipeline.load()}
+    return {"requests": llm.load()}
 
 
 def ask_database(function, *args):
@@ -291,7 +324,7 @@ def administrator(given: Annotated[HTTPBasicCredentials | None, Depends(HTTPBasi
 class FieldData(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
     hint: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""
-    owner: Literal["document", "clinic", "patient"]
+    owner: Literal["document", "clinic", "patient", "specimen"]
     type: Literal["varchar", "integer", "decimal", "date", "phone", "email"] = "varchar"
     role: Literal["", "identify", "newest"] = ""
     multiple: bool = False

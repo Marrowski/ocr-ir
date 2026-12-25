@@ -7,6 +7,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY *.py schema.sql ./
+COPY core core
 COPY static static
 
 RUN useradd --uid 1000 app && mkdir -p /data/work && chown -R app:app /data

@@ -112,6 +112,7 @@ async function showOne(id) {
   if (location.hash.slice(1) !== id) return;
   $("title").textContent = patient.name;
   const titles = Object.fromEntries(patient.documents.map(d => [d.document, d.title || "Без назви"]));
+  const dated = Object.fromEntries(patient.documents.map(d => [d.document, d]));
   const source = entry => `${titles[entry.document]}${entry.date ? ", " + entry.date : ""}`;
   $("one").replaceChildren(
     make("p", "", "Клініка: ", make("b", "", patient.clinics.map(clinic => clinic.name).join(", ") || "не вказано")),
@@ -120,6 +121,15 @@ async function showOne(id) {
       field.name, field.value, source(field),
       make("div", "", ...field.earlier.map(entry => make("div", "", entry.value, make("span", "muted", ` (${source(entry)})`)))),
     ]))),
+    ...(patient.specimens.length ? [
+      make("h2", "", `Спецімени (${patient.specimens.length})`),
+      make("p", "muted", "Однаковий спецімен із кількох документів показано один раз. Якщо дані різні, це окремі рядки."),
+      make("div", "wide", table(["Вид", "Дані", "Звідки"], patient.specimens.map(one => [
+        KINDS[one.kind][0],
+        one.fields.map(field => `${field.name}: ${field.value}`).join("; ") || make("span", "muted", "немає даних"),
+        make("div", "", ...one.sources.map(({ document, page }) => make("div", "", source(dated[document]), page ? `, стор. ${page}` : ""))),
+      ]))),
+    ] : []),
     make("h2", "", `Документи (${patient.documents.length})`),
     ...patient.documents.map(record => documentBox(
       { ...record, patient, facts: [], candidates: [] },

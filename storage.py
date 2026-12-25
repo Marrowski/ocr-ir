@@ -30,6 +30,13 @@ def folder() -> Path:
     return Path(os.environ.get("WORK_DIR", "").strip() or ROOT / "work")
 
 
+def write(path: Path, data: bytes) -> None:
+    with path.open("wb") as file:
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+
+
 class Upload:
     def __init__(self, number: str):
         self.id = number
@@ -53,9 +60,9 @@ class Upload:
         number = uuid.uuid4().hex
         place = folder() / number
         place.mkdir(parents=True)
-        (place / "source").write_bytes(data)
+        write(place / "source", data)
         info = {"name": name, "hash": hashlib.sha256(data).hexdigest(), "pages": pages, "pdf": is_pdf, "tokens": [0, 0], "times": {}, "finished": False}
-        (place / "info.json").write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
+        write(place / "info.json", json.dumps(info, ensure_ascii=False).encode())
         return cls(number)
 
     @property
@@ -77,7 +84,7 @@ class Upload:
     def update(self, **changes) -> None:
         self.info.update(changes)
         fresh = self.place / "info.new"
-        fresh.write_text(json.dumps(self.info, ensure_ascii=False), encoding="utf-8")
+        write(fresh, json.dumps(self.info, ensure_ascii=False).encode())
         fresh.replace(self.place / "info.json")
 
     def remove(self) -> None:

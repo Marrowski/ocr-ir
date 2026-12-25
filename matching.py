@@ -2,6 +2,7 @@ import datetime
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from decimal import Decimal
 from difflib import SequenceMatcher
 
 
@@ -64,9 +65,20 @@ def key(what: Field, value: str) -> str:
             return "".join(word for word in words(value.replace(".", "")) if word not in COMPANY)
         return " ".join(words(value))
     result = squash(value)
-    if what.role == "identify":
+    if what.role == "identify" and what.owner != "specimen":
         return result if len(result) >= 4 else ""
     return result
+
+
+def exact(what: Field, value: str) -> str:
+    if what.type in ("date", "phone", "email"):
+        return key(what, value) or squash(value)
+    text = "".join(unicodedata.normalize("NFKC", value).casefold().split())
+    text = text.lstrip("#№") or text
+    number = text.replace(",", ".")
+    if re.fullmatch(r"[+-]?\d+", number) or what.type == "decimal" and re.fullmatch(r"[+-]?\d+\.\d+", number):
+        return str(Decimal(number).normalize())
+    return text
 
 
 def swapped(date: str) -> str:

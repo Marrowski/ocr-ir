@@ -8,7 +8,7 @@ x-app: &app
     LLM_BASE_URL: ${DOCKER_LLM_BASE_URL:-http://host.docker.internal:8080/v1}
     DATABASE_URL: postgresql://ocr_ir@db:5432/ocr_ir
     PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-    REDIS_URL: redis://redis:6379/0
+    BROKER_URL: amqp://ocr_ir:${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}@rabbitmq:5672//
     HOST: 0.0.0.0
     WORK_DIR: /data/work
   extra_hosts:
@@ -18,7 +18,7 @@ x-app: &app
   depends_on:
     db:
       condition: service_healthy
-    redis:
+    rabbitmq:
       condition: service_healthy
   restart: unless-stopped
 
@@ -30,13 +30,18 @@ services:
 
   worker:
     <<: *app
-    command: celery -A tasks worker --loglevel=INFO --concurrency=${DOCUMENTS_AT_ONCE:-2}
-    healthcheck:
+    command: celery -A tasks worker --loglevel=INFO --queues=documents --concurrency=${DOCUMENTS_AT_ONCE:-2}
+    healthcheck: &worker-health
       test: ["CMD-SHELL", "celery -A tasks inspect ping -d celery@$$HOSTNAME --timeout 5"]
       interval: 60s
       timeout: 20s
       start_period: 40s
       start_interval: 3s
+
+  quick:
+    <<: *app
+    command: celery -A tasks worker --loglevel=INFO --queues=quick --concurrency=2
+    healthcheck: *worker-health
 
   beat:
     <<: *app
@@ -44,16 +49,34 @@ services:
     healthcheck:
       disable: true
 
-  redis:
-    image: redis:8-alpine
-    command: redis-server --appendonly yes
+  tunnel:
+    profiles: ["tunnel"]
+    build: ./tunnel
+    image: ocr-ir-tunnel
+    environment:
+      TUNNEL_SSH: ${TUNNEL_SSH:-}
+      TUNNEL_TARGET: ${TUNNEL_TARGET:-127.0.0.1:8080}
     volumes:
-      - queue:/data
+      - ${TUNNEL_KEY:-/dev/null}:/keys/key:ro
+      - ${TUNNEL_KNOWN_HOSTS:-/dev/null}:/keys/known_hosts:ro
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4-alpine
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ocr_ir
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: -rabbit consumer_timeout 86400000
+    volumes:
+      - broker:/var/lib/rabbitmq
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 3s
-      timeout: 3s
-      retries: 40
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 60s
+      start_interval: 2s
     restart: unless-stopped
 
   db:
@@ -74,4 +97,4 @@ services:
 volumes:
   files:
   database:
-  queue:
+  broker:

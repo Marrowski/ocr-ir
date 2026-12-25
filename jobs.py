@@ -1,165 +1,145 @@
 import json
-import os
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 
 import numpy as np
 import psycopg
-import redis
 
 import db
 import engine
 import pipeline
 import storage
+import turns
 import workflow
 from storage import Upload
 
-ALIVE = 30
 ATTEMPTS = 3
-KEEP_EVENTS = 24 * 60 * 60
 KEEP_ENDED = 10 * 60
 CORRECTING = 120
+SILENT = 60
+UNSENT = 10 * 60
+LOCKS = 726574
 LOST = "Обробка кілька разів переривалася. Спробуйте ще раз."
 
-CLAIM = """
-if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
-redis.call('HSET', KEYS[1], unpack(ARGV))
-return 1
-"""
-RELEASE = """
-if redis.call('HGET', KEYS[1], 'run') == ARGV[1] then return redis.call('DEL', KEYS[1]) end
-return 0
-"""
-
-_store: redis.Redis | None = None
 render_lock = threading.Lock()
 
 
-def redis_url() -> str:
-    return os.environ.get("REDIS_URL", "").strip() or "redis://127.0.0.1:6379/0"
+def current(upload: str) -> dict:
+    with engine.connection() as connection:
+        return connection.execute("SELECT * FROM jobs WHERE upload = %s", (upload,)).fetchone() or {}
 
 
-def store() -> redis.Redis:
-    global _store
-    if _store is None:
-        _store = redis.Redis.from_url(redis_url(), decode_responses=True, socket_connect_timeout=5, health_check_interval=30)
-    return _store
-
-
-def job_key(upload: str) -> str:
-    return f"job:{upload}"
-
-
-def alive_key(upload: str) -> str:
-    return f"alive:{upload}"
-
-
-def events_key(run: str) -> str:
-    return f"events:{run}"
-
-
-def current(upload: str) -> dict[str, str]:
-    return store().hgetall(job_key(upload))
+def note(upload: str, run: str, **values) -> None:
+    with engine.connection() as connection:
+        connection.execute(f"UPDATE jobs SET {', '.join(f'{name} = %s' for name in values)} WHERE upload = %s AND run = %s", (*values.values(), upload, run))
 
 
 def claim(upload: str, run: str, **values) -> None:
-    pairs = [part for pair in {"run": run, **values}.items() for part in pair]
-    if not store().eval(CLAIM, 1, job_key(upload), *pairs):
+    columns = {"upload": upload, "run": run, **values}
+    with engine.connection() as connection:
+        connection.execute("DELETE FROM jobs WHERE upload = %s AND state = 'correcting' AND sent < %s", (upload, time.time() - CORRECTING))
+        made = connection.execute(
+            f"INSERT INTO jobs ({', '.join(columns)}) VALUES ({', '.join(['%s'] * len(columns))}) ON CONFLICT (upload) DO NOTHING", list(columns.values())
+        )
+    if not made.rowcount:
         raise workflow.Refused("Документ ще опрацьовується.")
 
 
 def release(upload: str, run: str) -> None:
-    store().eval(RELEASE, 1, job_key(upload), run)
+    with engine.connection() as connection:
+        connection.execute("DELETE FROM jobs WHERE upload = %s AND run = %s", (upload, run))
 
 
 @contextmanager
 def correcting(upload: str, run: str) -> Iterator[None]:
-    claim(upload, run, state="correcting")
+    claim(upload, run, state="correcting", sent=time.time())
     try:
-        store().expire(job_key(upload), CORRECTING)
         yield
     finally:
         release(upload, run)
 
 
-def publish(run: str, kind: str, **fields) -> None:
+@contextmanager
+def held(upload: str, wait: float = 0) -> Iterator[bool]:
+    until = time.monotonic() + wait
+    with psycopg.connect(db.url(), autocommit=True, connect_timeout=5) as connection:
+        while not (free := connection.execute("SELECT pg_try_advisory_lock(%s, hashtext(%s))", (LOCKS, upload)).fetchone()[0]):
+            if time.monotonic() >= until:
+                break
+            time.sleep(0.2)
+        yield free
+
+
+def publish(upload: str, run: str, kind: str, **fields) -> None:
     line = json.dumps({"type": kind, **fields}, ensure_ascii=False) + "\n"
-    store().pipeline().xadd(events_key(run), {"line": line}).expire(events_key(run), KEEP_ENDED if kind == "end" else KEEP_EVENTS).execute()
+    with engine.connection() as connection, connection.transaction():
+        if kind == "end":
+            connection.execute("DELETE FROM jobs WHERE upload = %s AND run = %s", (upload, run))
+        connection.execute("INSERT INTO events (upload, run, kind, line) VALUES (%s, %s, %s, %s)", (upload, run, kind, line))
 
 
 def follow(upload: str, run: str) -> Iterator[str]:
-    last, over = "0", False
+    last = 0
     while True:
-        found = store().xread({events_key(run): last}, count=200, block=None if over else 2000)
-        for _, entries in found or []:
-            for last, entry in entries:
-                yield entry["line"]
-                if json.loads(entry["line"])["type"] == "end":
-                    return
-        if not found:
-            if over:
-                yield json.dumps({"type": "end", "message": None}) + "\n"
+        over = current(upload).get("run") != run
+        with engine.connection() as connection:
+            found = connection.execute("SELECT id, kind, line FROM events WHERE run = %s AND id > %s ORDER BY id", (run, last)).fetchall()
+        for event in found:
+            last = event["id"]
+            yield event["line"]
+            if event["kind"] == "end":
                 return
-            over = store().hget(job_key(upload), "run") != run
+        if over:
+            yield json.dumps({"type": "end", "message": None}) + "\n"
+            return
+        time.sleep(0.25)
+
+
+def slow(body: dict) -> bool:
+    step = engine.flow().next_step(body["step"], body["action"] == "approve")
+    return bool(step and step.slow)
 
 
 def enqueue(upload: Upload, run: str, body: dict, send) -> None:
+    now = time.time()
     claim(
-        upload.id, run, state="queued", step=body["step"], timed=int(body["action"] != "approve"), moved=0, attempts=0, started=time.time(),
+        upload.id, run, state="queued", step=body["step"], timed=body["action"] != "approve", started=now, sent=now,
         tokens=json.dumps(upload.info["tokens"]), times=json.dumps(upload.info["times"]), body=json.dumps(body, ensure_ascii=False),
     )
     try:
-        publish(run, "step", step=body["step"])
-        publish(run, "queued")
-        send(upload.id, run)
+        publish(upload.id, run, "step", step=body["step"])
+        publish(upload.id, run, "queued")
+        send(upload.id, run, slow(body))
     except BaseException:
         release(upload.id, run)
         raise
 
 
-@contextmanager
-def heartbeat(upload: str) -> Iterator[None]:
-    over = threading.Event()
-
-    def beat() -> None:
-        while not over.wait(ALIVE / 4):
-            try:
-                store().expire(alive_key(upload), ALIVE)
-            except redis.RedisError:
-                continue
-
-    thread = threading.Thread(target=beat, daemon=True)
-    thread.start()
-    try:
-        yield
-    finally:
-        over.set()
-        thread.join()
-
-
-def perform(upload: str, run: str) -> None:
-    if not store().set(alive_key(upload), run, nx=True, ex=ALIVE):
-        return
-    job = current(upload)
-    if job.get("run") != run:
-        store().delete(alive_key(upload))
-        return
-    with heartbeat(upload):
-        attempt = store().hincrby(job_key(upload), "attempts", 1)
-        store().hset(job_key(upload), mapping={"state": "running", "started": time.time()})
-        publish(run, "started")
-        finish(upload, run, LOST if attempt > ATTEMPTS else work(upload, run, attempt))
+def perform(upload: str, run: str, repeated: bool = False) -> None:
+    with held(upload, 5 if repeated else 0) as free:
+        if not free:
+            return
+        with engine.connection() as connection:
+            job = connection.execute(
+                "UPDATE jobs SET state = 'running', attempts = attempts + 1, started = %s WHERE upload = %s AND run = %s RETURNING attempts", (time.time(), upload, run)
+            ).fetchone()
+        if not job:
+            return
+        publish(upload, run, "started")
+        finish(upload, run, LOST if job["attempts"] > ATTEMPTS else work(upload, run, job["attempts"]))
 
 
 def work(upload: str, run: str, attempt: int) -> str | None:
     try:
         found = Upload(upload)
-        body, flow = json.loads(current(upload)["body"]), engine.flow()
+        job, flow = current(upload), engine.flow()
+        body = job["body"]
         layouts, tables = flow.gathered(upload)
-        progress = Progress(upload, run, layouts, tables, set(body["redo"]) if body["action"] == "again" else set())
-        for event in events_of(flow, found, body, attempt):
+        progress = Progress(job, layouts, tables, set(body["redo"]) if body["action"] == "again" else set())
+        for event in events_of(flow, found, body, attempt > 1 and job["moved"]):
             progress.take(event)
     except workflow.Refused as error:
         return str(error)
@@ -172,11 +152,11 @@ def work(upload: str, run: str, attempt: int) -> str | None:
     return None
 
 
-def events_of(flow: workflow.Workflow, upload: Upload, body: dict, attempt: int) -> Iterator[dict]:
-    context, started = context_of(upload), bool(flow.snapshot(upload.id).values)
-    if not started:
+def events_of(flow: workflow.Workflow, upload: Upload, body: dict, begun: bool) -> Iterator[dict]:
+    context, snapshot = context_of(upload), flow.snapshot(upload.id)
+    if not snapshot.values:
         return flow.begin(upload.id, upload.info["name"], upload.info["hash"], upload.pages, context)
-    if attempt > 1 or body["action"] == "start":
+    if begun or body["action"] == "start":
         return flow.proceed(upload.id, context)
     if body["action"] == "approve":
         return flow.approve(upload.id, body["step"], context, **body["values"])
@@ -194,87 +174,106 @@ def context_of(upload: Upload) -> pipeline.Context:
 def finish(upload: str, run: str, message: str | None) -> None:
     try:
         job, flow, found = current(upload), engine.flow(), Upload(upload)
-        times = json.loads(job["times"])
-        if job["state"] == "running" and int(job["moved"]) and int(job["timed"]):
-            times[job["step"]] = round((time.time() - float(job["started"])) * 1000)
+        times = job["times"]
+        if job["state"] == "running" and job["moved"] and job["timed"]:
+            times[job["step"]] = round((time.time() - job["started"]) * 1000)
         try:
             finished = flow.view(upload)["passed"] == len(workflow.STEPS)
         except db.NotFound:
             finished = False
-        found.update(tokens=json.loads(job["tokens"]), times=times, finished=finished)
+        found.update(tokens=job["tokens"], times=times, finished=finished)
         flow.tidy(upload)
     except psycopg.Error as error:
         message = message or db.problem(error)
     except (storage.Missing, OSError, workflow.Refused) as error:
         message = message or f"Помилка: {error}"
     finally:
-        release(upload, run)
-        store().delete(alive_key(upload))
-        publish(run, "end", message=message)
+        publish(upload, run, "end", message=message)
 
 
 def stop(upload: str, kill) -> bool:
     job = current(upload)
     if job.get("state") not in ("queued", "running"):
         return True
-    run = job["run"]
-    if store().set(alive_key(upload), "stop", nx=True, ex=ALIVE):
-        if current(upload).get("run") == run:
-            finish(upload, run, None)
-        else:
-            store().delete(alive_key(upload))
-        return True
-    kill(run)
-    for _ in range(50):
-        if current(upload).get("run") != run:
-            return True
-        if store().get(f"killed:{run}"):
-            time.sleep(0.2)
-            finish(upload, run, None)
-            return True
+    for turn in range(50):
+        with held(upload) as free:
+            if free:
+                if current(upload).get("run") == job["run"]:
+                    finish(upload, job["run"], None)
+                return True
+        if turn % 10 == 0:
+            kill(job["run"])
         time.sleep(0.2)
     return False
 
 
-def killed(run: str) -> None:
-    store().set(f"killed:{run}", 1, ex=60)
+def interrupted() -> Iterator[tuple[str, str, bool]]:
+    now = time.time()
+    with engine.connection() as connection:
+        rows = connection.execute(
+            "SELECT upload, run, step, body FROM jobs WHERE state = 'running' AND started < %s AND sent < %s OR state = 'queued' AND sent < %s ORDER BY sent",
+            (now - SILENT, now - SILENT, now - UNSENT),
+        ).fetchall()
+    for row in rows:
+        with held(row["upload"]) as free:
+            if not free or current(row["upload"]).get("run") != row["run"]:
+                continue
+            note(row["upload"], row["run"], state="queued", sent=now)
+        publish(row["upload"], row["run"], "queued")
+        yield row["upload"], row["run"], slow({**row["body"], "step": row["step"]} if row["step"] == row["body"]["step"] else {"step": row["step"], "action": "start"})
 
 
-def interrupted() -> Iterator[tuple[str, str]]:
-    for key in store().scan_iter("job:*"):
-        upload = key.removeprefix("job:")
-        job = current(upload)
-        if job.get("state") == "running" and not store().exists(alive_key(upload)):
-            store().hset(key, "state", "queued")
-            publish(job["run"], "queued")
-            yield upload, job["run"]
+def wake(send) -> None:
+    for upload, step in turns.ready():
+        try:
+            enqueue(Upload(upload), uuid.uuid4().hex, {"action": "start", "step": step, "redo": [], "values": {}}, send)
+        except workflow.Refused:
+            continue
+        except storage.Missing:
+            turns.leave(upload)
 
 
 def clean() -> None:
+    with engine.connection() as connection:
+        connection.execute(
+            "DELETE FROM events WHERE run IN (SELECT run FROM events WHERE kind = 'end' AND at < now() - make_interval(secs => %s))", (KEEP_ENDED,)
+        )
+        connection.execute("DELETE FROM events e WHERE at < now() - interval '1 day' AND NOT EXISTS (SELECT FROM jobs j WHERE j.run = e.run)")
     for upload in storage.everything():
-        if upload.expired and not store().exists(job_key(upload.id)):
-            engine.flow().forget(upload.id)
-            upload.remove()
+        if upload.expired and not current(upload.id):
+            forget(upload)
+    known = {upload.id for upload in storage.everything()}
+    for upload in turns.ahead():
+        if upload not in known:
+            turns.leave(upload)
+
+
+def forget(upload: Upload) -> None:
+    engine.flow().forget(upload.id)
+    turns.leave(upload.id)
+    with engine.connection() as connection:
+        connection.execute("DELETE FROM events WHERE upload = %s", (upload.id,))
+    upload.remove()
 
 
 class Progress:
-    def __init__(self, upload: str, run: str, layouts: dict, tables: dict, redo: set[int]):
-        job = current(upload)
-        self.upload, self.run, self.step = upload, run, job["step"]
-        self.timed, self.started = bool(int(job["timed"])), float(job["started"])
-        self.tokens, self.times = json.loads(job["tokens"]), json.loads(job["times"])
+    def __init__(self, job: dict, layouts: dict, tables: dict, redo: set[int]):
+        self.upload, self.run, self.step, self.moved = job["upload"], job["run"], job["step"], job["moved"]
+        self.timed, self.started, self.tokens, self.times = job["timed"], job["started"], job["tokens"], job["times"]
         self.layouts = {place: value for place, value in layouts.items() if place[0] not in redo}
         self.tables = {place: value for place, value in tables.items() if place[0] not in redo}
 
     def note(self, **values) -> None:
-        store().hset(job_key(self.upload), mapping=values)
+        note(self.upload, self.run, **values)
 
     def add(self, kind: str, **fields) -> None:
-        publish(self.run, kind, **fields)
+        publish(self.upload, self.run, kind, **fields)
 
     def take(self, event: dict) -> None:
         kind, page, part = event["type"], event.get("page"), event.get("part")
-        self.note(moved=1)
+        if not self.moved:
+            self.moved = True
+            self.note(moved=True)
         if tokens := event.get("tokens"):
             self.tokens = [a + b for a, b in zip(self.tokens, tokens)]
             self.note(tokens=json.dumps(self.tokens))
@@ -301,7 +300,7 @@ class Progress:
         if self.timed:
             self.times[self.step] = round((now - self.started) * 1000)
         self.step, self.timed, self.started = step, True, now
-        self.note(step=step, timed=1, started=now, times=json.dumps(self.times))
+        self.note(step=step, timed=True, started=now, times=json.dumps(self.times))
 
     def sheet(self, page: int, part: int) -> None:
         if (page, part) in self.layouts:
