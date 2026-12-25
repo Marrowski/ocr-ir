@@ -211,3 +211,64 @@ def same_clinic(fields: list[Field], new: Values, known: dict[int, Values]) -> i
         if proven and (not names or not others or any(alike(a, b) for a in names for b in others)):
             return number
     return None
+
+
+SURE = 0.6
+LIKELY = 0.45
+AHEAD = 0.04
+TAKEN = 0.15
+
+
+@dataclass
+class Advice:
+    known: bool
+    row: int | None = None
+
+
+def _spelled(text: str) -> str:
+    return re.sub(r" ?([^\w ]) ?", r"\1", " ".join(unicodedata.normalize("NFKC", text).casefold().split()))
+
+
+def _ratio(a: str, b: str) -> float:
+    return 1.0 if a == b else SequenceMatcher(None, a, b, autojunk=False).ratio() if a and b else 0.0
+
+
+def _near(given: list[str], row: list[str]) -> float | None:
+    ratios = [_ratio(one, other) for one, other in zip(given[1:], row[1:]) if one and other]
+    return sum(ratios) / len(ratios) if ratios else None
+
+
+def advise(reference: list[list[str]], given: list[list[str]]) -> tuple[list[Advice | None], list[int]]:
+    rows, entries = [[squash(cell) for cell in row] for row in reference], [[squash(cell.replace("[illegible]", "")) for cell in row] for row in given]
+    by_key: dict[str, list[int]] = {}
+    by_rest: dict[tuple[str, ...], list[int]] = {}
+    for n, row in enumerate(rows):
+        by_key.setdefault(row[0], []).append(n)
+        if any(row[1:]):
+            by_rest.setdefault(tuple(row[1:]), []).append(n)
+    result: list[Advice | None] = [None] * len(entries)
+    used: set[int] = set()
+    for at, entry in enumerate(entries):
+        same = by_key.get(entry[0], []) if entry[0] else []
+        if not same:
+            continue
+        whole = ["" if "[illegible]" in cell else text for cell, text in zip(given[at], entry)]
+        near = {n: _near(whole, rows[n]) for n in same}
+        best = max(same, key=lambda n: near[n] or 0)
+        twins = by_rest.get(tuple(whole[1:]), []) if any(whole[1:]) else []
+        if (near[best] is None or near[best] >= SURE) and (not twins or best in twins):
+            result[at] = Advice(_spelled(given[at][0]) == _spelled(reference[best][0]), best)
+            used.add(best)
+    for at, entry in enumerate(entries):
+        if result[at] or not any(entry):
+            continue
+        scores = []
+        for n, row in enumerate(rows):
+            near, key = _near(entry, row), _ratio(entry[0], row[0]) if entry[0] else None
+            parts = [part for part in (near, key) if part is not None]
+            scores.append((sum(parts) / len(parts) - (TAKEN if n in used else 0) if parts else 0, n))
+        scores.sort(reverse=True)
+        sure = scores and scores[0][0] >= LIKELY and (len(scores) < 2 or scores[0][0] - scores[1][0] >= AHEAD)
+        result[at] = Advice(False, scores[0][1] if sure else None)
+    met = used | {advice.row for advice in result if advice and advice.row is not None}
+    return result, [n for n in range(len(rows)) if n not in met]

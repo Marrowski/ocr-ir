@@ -39,6 +39,25 @@ def _lines(ink: np.ndarray) -> list[tuple[int, int]]:
     return [(a, b) for a, b in _runs(ink.sum(axis=1) > 1) if b - a > 3]
 
 
+def _printed(lines: list[tuple[int, int]]) -> list[int]:
+    if len(lines) < 4:
+        return [1] * len(lines)
+    height, pitch = np.median([b - a for a, b in lines]), np.median(np.diff([a for a, _ in lines]))
+    return [max(1, round((b - a - height) / pitch) + 1) for a, b in lines]
+
+
+def printed(gray: np.ndarray) -> int:
+    return sum(_printed(_lines(_ink(gray))))
+
+
+def halves(gray: np.ndarray) -> int | None:
+    lines = _lines(_ink(gray))
+    if len(lines) < 4:
+        return None
+    middle = len(lines) // 2
+    return (lines[middle - 1][1] + lines[middle][0]) // 2
+
+
 def _gutter(ink: np.ndarray) -> tuple[int, int, int] | None:
     height, width = ink.shape
     step = max(4, round(width * GUTTER))

@@ -169,6 +169,13 @@ p.note { margin: 14px 0 0; color: var(--ink); font-size: 14px; padding: 10px 14p
 .rows th { padding: 6px 8px; font-weight: 600; }
 .rows .short { min-width: 0; width: 1%; white-space: nowrap; }
 .rows .doubt { padding: 2px 4px; }
+.rows .advice button { margin-left: 4px; }
+.rows tr.odd td:first-child { box-shadow: inset 3px 0 0 var(--warn); }
+.rows table.only-odd tbody tr:not(.odd) { display: none; }
+.notes p { margin: 0 0 6px; }
+.notes .only { display: block; }
+.notes details { margin-top: 6px; font-size: 14px; }
+.notes ul { max-height: 220px; margin: 6px 0; overflow-y: auto; }
 .owner p, .hint { margin: 10px 0 0; color: var(--muted); font-size: 14px; }
 .person { margin-top: 10px; }
 .choices { display: grid; gap: 2px; margin: 10px 0 0; padding: 0; border: 0; }
@@ -868,8 +875,10 @@ function groupTable(of, index, group, own) {
   for (const text of [...(whose ? ["Пацієнт"] : []), ...group.fields.map(field => field.name), "Стор."]) head.append(el("th", "", text));
   head.lastChild.className = "short";
   if (!abort) head.append(el("th", "short"));
+  const lines = [];
   own.forEach((n, at) => {
-    const entry = entries[n], row = body.insertRow(), where = el("td", "short");
+    const entry = entries[n], row = body.insertRow(), where = el("td", "short"), advice = el("div", "doubt advice");
+    lines.push({ entry, row, advice, cells: {} });
     if (whose) {
       const doubt = el("div", "doubt", "Виберіть пацієнта"), people = peopleSelect(of, index, entry, doubt);
       people.setAttribute("aria-label", `Пацієнт, рядок ${at + 1}`);
@@ -882,6 +891,7 @@ function groupTable(of, index, group, own) {
       value.disabled = !!abort;
       value.setAttribute("aria-label", `${name}, рядок ${at + 1}`);
       cell.append(value, doubt);
+      lines.at(-1).cells[id] = cell;
     }
     if (entry.page) where.append(pageButton(entry.page));
     row.append(where);
@@ -896,9 +906,62 @@ function groupTable(of, index, group, own) {
     row.append(last);
   });
   wide.append(table);
-  box.append(wide);
+  const notes = el("div", "notes");
+  box.append(notes, wide);
+  let timer = 0;
+  const later = () => { clearTimeout(timer); timer = setTimeout(() => compare(of, group, lines, notes), 500); };
+  table.addEventListener("input", later);
+  compare(of, group, lines, notes);
   return box;
 }
+
+const compared = new Map();
+async function compare(of, group, lines, notes) {
+  const rows = lines.map(({ entry }) => Object.fromEntries(entry.fields.map(field => [field.id, field.value]))), body = JSON.stringify({ rows });
+  let found = compared.get(group.id);
+  if (found?.body !== body) {
+    try {
+      const response = await fetch(`/api/groups/${group.id}/check`, { method: "POST", headers: { "Content-Type": "application/json" }, body });
+      if (!response.ok) return;
+      found = { body, ...await response.json() };
+    } catch { return; }
+    if (JSON.stringify({ rows: lines.map(({ entry }) => Object.fromEntries(entry.fields.map(field => [field.id, field.value]))) }) !== body) return;
+    compared.set(group.id, found);
+  }
+  if (!found.count) return;
+  let doubtful = 0;
+  lines.forEach(({ entry, row, advice, cells }, n) => {
+    const one = found.advice[n], odd = !!one && !one.known;
+    advice.replaceChildren();
+    row.classList.toggle("odd", odd);
+    if (!odd) return advice.remove();
+    doubtful++;
+    advice.append(one.values ? `Немає в довіднику. Мабуть: ${Object.values(one.values).filter(Boolean).join(" · ")} ` : "Немає в довіднику. Звірте зі сканом.");
+    if (one.values && !abort) {
+      const accept = el("button", "small", "Замінити");
+      accept.setAttribute("aria-label", `Замінити на ${Object.values(one.values).filter(Boolean).join(", ")}, рядок ${n + 1}`);
+      accept.onclick = () => changeEntries(of, () => {
+        for (const field of entry.fields) if (one.values[field.id]) Object.assign(field, { value: one.values[field.id], edited: true });
+      });
+      advice.append(accept);
+    }
+    (cells[found.field] || row.cells[0]).append(advice);
+  });
+  const only = el("label", "only"), tick = el("input"), table = lines[0].row.closest("table");
+  tick.type = "checkbox";
+  tick.checked = !!onlyOdd && doubtful > 0;
+  tick.onchange = () => { onlyOdd = tick.checked; table.classList.toggle("only-odd", onlyOdd); };
+  table.classList.toggle("only-odd", tick.checked);
+  only.append(tick, ` Показати лише ті, що треба перевірити (${doubtful})`);
+  notes.replaceChildren(el("p", "", `У довіднику записів: ${found.count}. ${doubtful ? `Не збіглося рядків: ${doubtful}.` : "Усі рядки збіглися."}`), ...(doubtful ? [only] : []));
+  if (found.missing.length && found.missing.length <= found.count / 2) {
+    const lost = el("details"), list = el("ul");
+    lost.append(el("summary", "", `Є в довіднику, але не знайдено в документі: ${found.missing.length}`), list);
+    list.append(...found.missing.map(text => el("li", "", text)));
+    notes.append(lost);
+  }
+}
+let onlyOdd = false;
 
 function changeEntries(name, change) {
   change();

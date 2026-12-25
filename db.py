@@ -1,3 +1,4 @@
+import csv
 import os
 import re
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ DATE = (
 )
 NEWEST = "date DESC NULLS LAST, d.created_at DESC, d.id DESC"
 SPECIMENS = ("oocyte", "embryo", "sperm", "fetus")
+MOST_REFERENCE = 20_000
 Fact = tuple[int, str, int | None]
 Choice = int | Literal["new", "none"]
 
@@ -115,12 +117,12 @@ def delete_field(number: int) -> None:
 
 def groups() -> list[dict]:
     with connect() as db:
-        return db.execute("SELECT id, name, hint, multiple FROM field_groups ORDER BY id").fetchall()
+        return db.execute("SELECT id, name, hint, multiple, coalesce(jsonb_array_length(reference->'rows'), 0) AS reference FROM field_groups ORDER BY id").fetchall()
 
 
 def wanted_groups(wanted: list[Field]) -> list[dict]:
     used = {field.group_id for field in wanted}
-    return [group for group in groups() if group["id"] in used]
+    return [{key: group[key] for key in ("id", "name", "hint", "multiple")} for group in groups() if group["id"] in used]
 
 
 def save_group(number: int | None, name: str, hint: str, multiple: bool) -> None:
@@ -132,6 +134,45 @@ def save_group(number: int | None, name: str, hint: str, multiple: bool) -> None
                 raise NotFound
     except psycopg.errors.UniqueViolation as error:
         raise Refused(f"Група «{name}» уже є.") from error
+
+
+def reference(number: int) -> dict:
+    with connect() as db:
+        row = db.execute("SELECT reference FROM field_groups WHERE id = %s", (number,)).fetchone()
+        if not row:
+            raise NotFound
+        names = {field.id: field.name for field in load_fields(db) if field.group_id == number}
+    found = row["reference"] or {"fields": [], "rows": []}
+    kept = [n for n, field in enumerate(found["fields"]) if field in names]
+    if not kept or kept[0] != 0:
+        return {"fields": [], "names": [], "rows": []}
+    return {"fields": [found["fields"][n] for n in kept], "names": [names[found["fields"][n]] for n in kept], "rows": [[row[n] for n in kept] for row in found["rows"]]}
+
+
+def save_reference(number: int, text: str) -> None:
+    with connect() as db:
+        names = {field.name.casefold(): field.id for field in load_fields(db) if field.group_id == number}
+        found = read_reference(text, names) if text.strip() else None
+        if not db.execute("UPDATE field_groups SET reference = %s WHERE id = %s", (Jsonb(found) if found else None, number)).rowcount:
+            raise NotFound
+
+
+def read_reference(text: str, names: dict[str, int]) -> dict:
+    lines = text.lstrip("\ufeff").strip().splitlines()
+    mark = max("\t;,", key=lines[0].count)
+    rows = [[cell.strip() for cell in row] for row in csv.reader(lines, delimiter=mark) if any(cell.strip() for cell in row)]
+    head = [name.casefold() for name in rows[0]]
+    unknown = [name for name in rows[0] if name.casefold() not in names]
+    if unknown or len(set(head)) != len(head):
+        raise Refused(f"У першому рядку довідника мають бути назви полів групи, кожна один раз. Немає такого поля: {', '.join(name or '(порожньо)' for name in unknown) or 'назва повторюється'}.")
+    wrong = next((n for n, row in enumerate(rows[1:], 2) if len(row) != len(head) or not row[0]), None)
+    if wrong:
+        raise Refused(f"У рядку {wrong} довідника має бути стільки ж значень, як у першому, і перше не може бути порожнім: {mark.join(rows[wrong - 1])[:80]}")
+    if len(rows) < 2:
+        raise Refused("У довіднику немає жодного рядка, крім назв полів.")
+    if len(rows) > MOST_REFERENCE:
+        raise Refused(f"Довідник завеликий: найбільше {MOST_REFERENCE} рядків.")
+    return {"fields": [names[name] for name in head], "rows": [list(row) for row in dict.fromkeys(map(tuple, rows[1:]))]}
 
 
 def delete_group(number: int) -> None:

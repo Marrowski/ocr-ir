@@ -39,6 +39,10 @@ form label { display: grid; gap: 4px; align-content: start; font-weight: 600; fo
 form label.check { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 8px; font-weight: 400; }
 form input:not([type=checkbox]), select { font: inherit; font-weight: 400; width: 100%; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--desk); color: var(--ink); }
 form .buttons { grid-column: 1 / -1; display: flex; gap: 10px; }
+form[hidden] { display: none; }
+#reference-form { margin-top: 32px; }
+#reference-form > * { grid-column: 1 / -1; margin: 0; }
+form textarea { width: 100%; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--desk); color: var(--ink); font: 13px/1.5 ui-monospace, Consolas, monospace; resize: vertical; }
 .wide { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; background: var(--sheet); }
 th, td { padding: 7px 10px; border: 1px solid var(--line); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
@@ -73,6 +77,15 @@ small { display: block; color: var(--muted); font-weight: 400; }
     <label class="check"><input type="checkbox" id="group-multiple"><span>Таких записів у документі може бути багато: кожен рядок таблиці або списку буде окремим записом</span></label>
     <div class="buttons"><button class="primary" id="group-save"></button><button type="button" id="group-cancel">Скасувати</button></div>
   </form>
+  <form id="reference-form" hidden>
+    <h2 id="reference-title"></h2>
+    <p>Перелік правильних значень, наприклад усі гени панелі з хворобами. Система звірить із ним кожен рядок групи й підкаже, де в документі, мабуть, прочитано неправильно. Сама вона нічого не замінює.</p>
+    <p id="reference-how"></p>
+    <label>Довідник<textarea id="reference-text" rows="12" spellcheck="false"></textarea></label>
+    <label>Або взяти з файлу CSV<input type="file" id="reference-file" accept=".csv,.tsv,.txt,text/csv,text/plain"></label>
+    <div class="buttons"><button class="primary" id="reference-save">Зберегти довідник</button><button type="button" id="reference-cancel">Скасувати</button></div>
+    <p id="reference-problem" role="alert" hidden></p>
+  </form>
   <div id="list"></div>
 </main>
 <script src="/static/patients.js"></script>
@@ -92,7 +105,7 @@ const TYPES = {
 const markOf = (owner, type) => owner === "clinic" ? "Впізнавати клініку за цим полем" : owner === "patient" ? "Впізнавати пацієнта за цим полем"
   : owner === "specimen" ? "За цим полем відрізняти спецімени (номер, код)"
   : owner === "document" && type === "date" ? "За цією датою видно, який документ новіший" : "";
-let editing = null, editingGroup = null, groups = [];
+let editing = null, editingGroup = null, groups = [], known = [], listing = null;
 const groupOf = value => value.startsWith("group:") ? Number(value.slice(6)) : null;
 const placeOf = field => field.owner === "group" ? `group:${field.group_id}` : field.owner;
 
@@ -135,6 +148,7 @@ const data = ({ name, hint, owner, group_id, type, role, multiple, active }) => 
 async function load() {
   const [fields, given] = await Promise.all([api("/api/fields"), api("/api/groups")]);
   groups = given;
+  known = fields;
   const chosen = $("owner").value || "patient", all = { ...OWNERS, ...Object.fromEntries(groups.map(group => [`group:${group.id}`, `Група «${group.name}»`])) };
   fill($("owner"), all, chosen in all ? chosen : "patient");
   adapt();
@@ -160,7 +174,33 @@ function groupHeading(group) {
     if (!confirm(`Видалити групу «${group.name}»?`)) return;
     if (await attempt(() => api(`/api/groups/${group.id}/delete`, {})) && editingGroup?.id === group.id) editGroup(null);
   };
-  return make("h2", "", `Група «${group.name}»`, " ", add, change, remove);
+  const list = make("button", "", group.reference ? `Довідник: ${group.reference}` : "Додати довідник");
+  list.onclick = () => editReference(group);
+  return make("h2", "", `Група «${group.name}»`, " ", add, change, ...(group.multiple ? [list] : []), remove);
+}
+
+const referenceProblem = text => { $("reference-problem").textContent = text || ""; $("reference-problem").hidden = !text; };
+async function editReference(group) {
+  listing = group;
+  $("reference-form").hidden = !group;
+  referenceProblem();
+  if (!group) return;
+  const names = known.filter(field => field.group_id === group.id).map(field => field.name);
+  $("reference-title").textContent = `Довідник групи «${group.name}»`;
+  $("reference-how").textContent = names.length
+    ? `Перший рядок: назви полів через крапку з комою, наприклад «${names.slice(0, 2).join(";")}». Першим ставте поле, яке треба звіряти. Далі по одному запису в рядку. Порожній довідник вимикає звірку.`
+    : "Спершу додайте до групи поля.";
+  $("reference-text").value = "";
+  $("reference-file").value = "";
+  $("reference-save").disabled = true;
+  $("reference-form").scrollIntoView();
+  try {
+    const { text } = await api(`/api/groups/${group.id}/reference`);
+    if (listing !== group) return;
+    $("reference-text").value = text;
+    $("reference-save").disabled = !names.length;
+    $("reference-text").focus();
+  } catch (error) { referenceProblem(error.message); }
 }
 
 function show(fields) {
@@ -220,6 +260,19 @@ $("group-form").onsubmit = async event => {
   $("group-save").disabled = false;
 };
 editGroup(null);
+$("reference-cancel").onclick = () => editReference(null);
+$("reference-file").onchange = async () => { if ($("reference-file").files[0]) $("reference-text").value = await $("reference-file").files[0].text(); };
+$("reference-form").onsubmit = async event => {
+  event.preventDefault();
+  referenceProblem();
+  $("reference-save").disabled = true;
+  try {
+    await api(`/api/groups/${listing.id}/reference`, { text: $("reference-text").value });
+    editReference(null);
+    await load();
+  } catch (error) { referenceProblem(error.message); }
+  $("reference-save").disabled = false;
+};
 attempt(() => {});
 </script>
 </body>

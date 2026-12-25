@@ -1,3 +1,4 @@
+import csv
 import hashlib
 import io
 import json
@@ -18,12 +19,13 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 from kombu.exceptions import OperationalError
 from PIL import Image, UnidentifiedImageError
-from pydantic import BaseModel, StringConstraints, create_model, model_validator
+from pydantic import BaseModel, Field, StringConstraints, create_model, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import db
 import engine
 import jobs
+import matching
 import pipeline
 import storage
 import tasks
@@ -391,6 +393,42 @@ def create_group(body: GroupData):
 def change_group(number: int, body: GroupData):
     ask_database(lambda: db.save_group(number, **body.model_dump()))
     return ask_database(db.groups)
+
+
+class ReferenceData(BaseModel):
+    text: Annotated[str, StringConstraints(max_length=2_000_000)]
+
+
+class GroupRows(BaseModel):
+    rows: Annotated[list[dict[int, Annotated[str, StringConstraints(max_length=10_000)]]], Field(max_length=5_000)]
+
+
+@app.get("/api/groups/{number}/reference")
+def show_reference(number: int):
+    found, out = ask_database(db.reference, number), io.StringIO()
+    if found["rows"]:
+        csv.writer(out, delimiter=";", lineterminator="\n").writerows([found["names"], *found["rows"]])
+    return {"text": out.getvalue()}
+
+
+@app.post("/api/groups/{number}/reference", dependencies=[Depends(administrator)])
+def change_reference(number: int, body: ReferenceData):
+    ask_database(db.save_reference, number, body.text)
+    return ask_database(db.groups)
+
+
+@app.post("/api/groups/{number}/check")
+def check_group(number: int, body: GroupRows):
+    found = ask_database(db.reference, number)
+    fields, rows = found["fields"], found["rows"]
+    if not rows:
+        return {"count": 0, "advice": [], "missing": []}
+    advice, missing = matching.advise(rows, [[row.get(field, "") for field in fields] for row in body.rows])
+    return {
+        "count": len(rows), "field": fields[0],
+        "advice": [one and {"known": one.known, "values": None if one.known or one.row is None else dict(zip(fields, rows[one.row]))} for one in advice],
+        "missing": [" · ".join(cell for cell in rows[n] if cell) for n in missing],
+    }
 
 
 @app.post("/api/groups/{number}/delete", dependencies=[Depends(administrator)])

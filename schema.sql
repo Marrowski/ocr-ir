@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS field_groups (
 CREATE UNIQUE INDEX IF NOT EXISTS field_groups_name ON field_groups (lower(name));
 ALTER TABLE fields ADD COLUMN IF NOT EXISTS group_id integer REFERENCES field_groups;
 ALTER TABLE mentions ADD COLUMN IF NOT EXISTS group_id integer REFERENCES field_groups ON DELETE CASCADE;
+ALTER TABLE field_groups ADD COLUMN IF NOT EXISTS reference jsonb;
 DROP INDEX IF EXISTS fields_name;
 CREATE UNIQUE INDEX IF NOT EXISTS fields_name_in_group ON fields (owner, coalesce(group_id, 0), lower(name));
 

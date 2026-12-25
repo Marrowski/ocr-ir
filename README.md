@@ -43,7 +43,7 @@ IR stands for intermediate representation: the full text and tables of a documen
 
 | Step | What happens | Uses the model |
 |---|---|---|
-| 1. IR extraction | Reads the text and tables of every page. A page with two dense columns of text is cut into pieces, column by column, and every piece is read enlarged | yes |
+| 1. IR extraction | Reads the text and tables of every page. A page with two dense columns of text is cut into pieces, column by column, and every piece is read enlarged. If a piece came back with fewer lines than are printed, it is read again by halves | yes |
 | 2. Clinic extraction | Finds the clinic fields in the approved text | yes |
 | 3. Patient extraction | Finds the patient fields, each patient's clinic and the fields of the document itself | yes |
 | 4. Specimen extraction | Lists every oocyte, embryo, sperm sample and fetus page by page, then finds the patient and the fields of each one | yes |
@@ -242,6 +242,26 @@ is too long for one answer, the document is divided and the parts are joined. Da
 are not extracted; they stay only in the text of the document.
 
 A field that already has stored values cannot be moved to another group: disable it and create a new one.
+
+In a group with many records per document the system looks for lines of the text that look like the found
+records but gave none, and asks the model about those lines once more.
+
+#### Reference list of a group
+
+A group with many records can have a list of correct values, for example every gene of a panel with its disease.
+Press "Додати довідник" next to the group on `/admin` and paste the list or choose a CSV file. The first line
+holds names of the group's fields, the field to check comes first:
+
+```csv
+Gene;Disease
+CFTR;Cystic fibrosis
+HBB;Beta-hemoglobinopathies
+```
+
+Semicolons, commas and tabs are accepted as separators. In step 5 every record is compared with the list by all its columns. A record that
+does not match is marked, with the most similar line of the list if one stands out and a button that takes it.
+Lines of the list that were not found in the document are shown too, if at least half of the list was found.
+The system never replaces a value by itself, and the list is not sent to the model.
 
 ### 2. Upload a document
 

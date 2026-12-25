@@ -32,6 +32,11 @@ CYRILLIC = r"[\u0400-\u04ff]"
 ARROW_ENDS = {"⊥", "⟂", "≠", "±", "┴", "+", "|", "↧", "T", "L"}
 IMAGE_PIXELS = 1_000_000
 DOCUMENT_CHARS = 24_000
+LONG_TEXT = 4_000
+MOST_REPEATS = 2
+LINES_AT_ONCE = 60
+COMMON_LEAST = 5
+COMMON_SHARE = 0.3
 PIECE_TOKENS = 2_500
 
 Box = tuple[float, float, float, float]
@@ -287,14 +292,15 @@ NUMBERS = {"integer": r"[-+]?\d+", "decimal": r"[-+]?\d+([.,]\d+)?"}
 
 def checked_fields(fields: dict[int, FieldValue | None], context: dict) -> dict[int, FieldValue]:
     source, last_attempt, wanted = squash(context["text"]), context.get("last_attempt"), context["wanted"]
+    partial = context.get("partial")
     missing = [n for n in range(1, len(wanted) + 1) if n not in fields]
     if missing and not last_attempt:
         raise ValueError(f"fields {missing} are missing from the answer: give null for a field that is not in the document")
     found, invented, wrong = {}, [], []
     for n, field in enumerate(wanted, 1):
         answer = fields.get(n) or FieldValue()
-        good = [value for value in answer.value if "[illegible]" not in value and squash(value) and is_written(value, source)]
-        if len(good) < len(answer.value):
+        good = [value for value in answer.value if (partial or "[illegible]" not in value) and squash(value.replace("[illegible]", "")) and is_written(value, source)]
+        if len(good) < len([value for value in answer.value if not partial or squash(value.replace("[illegible]", ""))]):
             invented.append(n)
         answer.value = good
         if field.type == "date" and len(good) == 1:
@@ -679,6 +685,9 @@ SEVERAL_IN_GROUP = """- "found" has one entry for each item of this kind: for ev
 - Never mix items: a value belongs to the item whose row or description it stands in. A value that is given once for all of them, such as a common date, belongs to each.
 - An item that is repeated on another page is one entry. An empty row or a printed form without values is none. Give an empty list if the document has no such item."""
 
+LEFT_OUT = """- Other items of this document are already written down. The text above holds only the lines that were left out. Give an entry for every line that states such an item.
+- "[illegible]" and "?" stand for a few words or letters that could not be read. Copy the rest of such a line all the same, each value into its own field."""
+
 WHOSE = """The document is about these patients:
 {patients}
 "patient" is the number of the patient the data belong to: the one in the same row, on the same form or named above. Give null if the document does not show it."""
@@ -783,11 +792,31 @@ def read_piece(image: np.ndarray, views: list[str]) -> tuple[PageLayout, list[in
     return ask(PageLayout, READ_PAGE.format(views=views[-1]), image, divisible=True, limit=PIECE_TOKENS)
 
 
+def written(layout: PageLayout) -> int:
+    return sum(len([line for line in block.text.split("\n") if line.strip()]) for block in layout.blocks if block.type == "text")
+
+
+def read_column(image: np.ndarray, view: str) -> tuple[PageLayout, list[int]]:
+    layout, tokens = read_piece(image, [view, ""])
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    expected, cut = columns.printed(gray), columns.halves(gray)
+    if cut is None or written(layout) >= expected or any(block.type == "table" for block in layout.blocks):
+        return layout, tokens
+    try:
+        parts = [read_piece(enlarged(part), [view, ""]) for part in (image[:cut], image[cut:])]
+    except ModelError:
+        return layout, tokens
+    tokens = add_tokens(tokens, add_tokens(parts[0][1], parts[1][1]))
+    again = PageLayout(title=layout.title, blocks=[block for part, _ in parts for block in part.blocks if block.type == "text"])
+    return (again if written(layout) < written(again) <= expected else layout), tokens
+
+
 def read_columns(page: int, box: Box, pieces: list[columns.Piece]) -> tuple[PageLayout, list[int]]:
     title, blocks, total = "", [], [0, 0]
     for number, (place, column) in enumerate(pieces, 1):
         view = PIECE_VIEW.format(number=number, count=len(pieces))
-        layout, tokens = read_piece(enlarged(rendered(page, inside(box, place))), [view, ""] if column else ["", view])
+        image = enlarged(rendered(page, inside(box, place)))
+        layout, tokens = read_column(image, view) if column else read_piece(image, ["", view])
         total = add_tokens(total, tokens)
         title = title or layout.title
         blocks += [block if block.type == "text" else block.model_copy(update={"box": on_page(place, block.box)}) for block in layout.blocks]
@@ -1258,6 +1287,70 @@ def halves(sheets: list[SheetText]) -> tuple[list[SheetText], list[SheetText]] |
     return tuple([sheet.model_copy(update={"blocks": [block.model_copy(update={key: whole(part)})]})] for part in (lines[:middle], lines[middle:]))
 
 
+def _holds(line: str, value: str) -> bool:
+    line, value = line.casefold(), value.casefold()
+    return value in line and bool(re.search(rf"(?<!\w){re.escape(value)}(?!\w)", line))
+
+
+def left_out(sheets: list[SheetText], found: list[Found]) -> list[tuple[int, int | None, str]]:
+    rows = [(one.page, [" ".join(text.split()) for value in one.values for text in value.value]) for one in found]
+    counts: dict[str, int] = {}
+    for _, row in rows:
+        for text in set(row):
+            counts[text] = counts.get(text, 0) + 1
+    common = {text for text, count in counts.items() if count >= max(COMMON_LEAST, COMMON_SHARE * len(rows))}
+    if not common:
+        return []
+    own = [(page, [text for text in row if text not in common]) for page, row in rows]
+    result, after = [], None
+    for sheet in sheets:
+        near = [(n, texts) for n, (page, texts) in enumerate(own) if texts and page in (None, sheet.page)]
+        earlier = [n for n, (page, _) in enumerate(own) if page is not None and page < sheet.page]
+        after, before = max([*earlier, *([] if after is None else [after])], default=None), ""
+        covered, total, missed = 0, 0, []
+        for block in sheet.blocks:
+            if block.type == "table":
+                before = ""
+                lines = [" | ".join(f"{name}: {cell}" for name, cell in zip(block.columns, row) if cell) for row in block.rows]
+            else:
+                lines = block.text.split("\n")
+            total += len([line for line in lines if line.strip()])
+            for line in (" ".join(line.split()) for line in lines):
+                whole = line if block.type == "table" else f"{before} {line}".strip()
+                if not any(_holds(line, text) for text in common):
+                    before = line if len(line) > 10 else ""
+                    continue
+                before = ""
+                holder = next((n for n, texts in near if all(_holds(whole, text) for text in texts)), None)
+                if holder is None:
+                    holder = next((n for n, texts in near if any(_holds(line, text) for text in texts if len(text) > 2)), None)
+                if holder is None:
+                    if not any(all(_holds(whole, text) for text in texts) for _, texts in own if len(texts) > 1):
+                        missed.append((sheet.page, after, whole))
+                else:
+                    after, covered = holder, covered + 1
+        alike = len(missed) >= COMMON_LEAST and 2 * (covered + len(missed)) >= total
+        if covered >= max(COMMON_LEAST, len(missed)) or alike:
+            result += missed
+    return result
+
+
+def put_back(found: list[Found], more: list[Found], missed: list[tuple[int, int | None, str]]) -> list[Found]:
+    known = [[value.value for value in one.values] for one in found]
+    places: dict[int | None, list[Found]] = {}
+    for one in more:
+        texts = [" ".join(text.split()) for value in one.values for text in value.value]
+        place = max(missed, key=lambda line: (sum(_holds(line[2], text) for text in texts), line[0] == one.page), default=None)
+        if place is None or sum(_holds(place[2], text) for text in texts) < 2 or [value.value for value in one.values] in known:
+            continue
+        one.page = place[0]
+        places.setdefault(place[1], []).append(one)
+    result = places.pop(None, [])
+    for n, one in enumerate(found):
+        result += [one, *places.pop(n, [])]
+    return result
+
+
 def find_group(group: dict, title: str, sheets: list[SheetText], fields: list[Wanted], patients: list[str]) -> tuple[list[Found], list[int]]:
     choice, several = len(patients) > 1, group["multiple"]
     about = SEVERAL_IN_GROUP if several else ONE_IN_GROUP.format(one="one entry for each patient who has such data" if choice else "one entry")
@@ -1266,20 +1359,24 @@ def find_group(group: dict, title: str, sheets: list[SheetText], fields: list[Wa
     reply = '{"found": [{' + '"patient": 1, ' * choice + '"page": 1, "fields": {"1": "...", "2": null}}]}'
     question = FIND_GROUP.format(name=group["name"], hint=f" ({group['hint']})" if group["hint"] else "", about=about, fields=listing(fields), reply=reply)
 
-    def look(part: list[SheetText]) -> tuple[list[Found], list[int]]:
-        text, smaller = "\n\n".join(map(sheet_text, part)), halves(part)
+    def look(part: list[SheetText], sure: bool = False, rule: str = about) -> tuple[list[Found], list[int]]:
+        text, smaller, empty = "\n\n".join(map(sheet_text, part)), halves(part), None
         if len(text) <= DOCUMENT_CHARS or not smaller:
             try:
                 answer, tokens = ask(
-                    FoundGroup, DOCUMENT.format(title=title, text=text) + question, text=f"{title}\n{text}", wanted=fields,
-                    pages={sheet.page for sheet in part}, patients=len(patients) if choice else 0, divisible=bool(smaller),
+                    FoundGroup, DOCUMENT.format(title=title, text=text) + question.replace(about, rule, 1), text=f"{title}\n{text}", wanted=fields,
+                    pages={sheet.page for sheet in part}, patients=len(patients) if choice else 0, divisible=bool(smaller), partial=several,
                 )
                 found = [Found([one.fields[n] for n in sorted(one.fields)], None, one.patient and one.patient - 1, None, one.page) for one in answer.found]
-                return [one for one in found if any(value.value for value in one.values)], tokens
+                found = [one for one in found if any(value.value for value in one.values)]
+                if found or sure or not several or not smaller or len(text) < LONG_TEXT:
+                    return found, tokens
+                empty = tokens
             except TooLong:
                 if not smaller:
                     raise
-        (first, used), (second, more) = map(look, smaller)
+        (first, used), (second, more) = (look(half, sure or empty is not None, rule) for half in smaller)
+        used = add_tokens(used, empty) if empty else used
         seen = [(one.patient, [value.value for value in one.values]) for one in first]
         return first + [one for one in second if (one.patient, [value.value for value in one.values]) not in seen], add_tokens(used, more)
 
@@ -1288,6 +1385,27 @@ def find_group(group: dict, title: str, sheets: list[SheetText], fields: list[Wa
         for one in found:
             one.patient = 0
     if several:
+        for _ in range(MOST_REPEATS):
+            missed = left_out(sheets, found)
+            if not missed:
+                break
+            count, more = len(found), []
+            for start in range(0, len(missed), LINES_AT_ONCE):
+                lines = missed[start : start + LINES_AT_ONCE]
+                rest = [
+                    SheetText(page=page, blocks=[TextPart(type="text", text="\n".join(line for at, _, line in lines if at == page))])
+                    for page in dict.fromkeys(page for page, _, _ in lines)
+                ]
+                try:
+                    some, used = look(rest, sure=True, rule=f"{about}\n{LEFT_OUT}")
+                except ModelError:
+                    continue
+                more, tokens = more + some, add_tokens(tokens, used)
+            found = put_back(found, more, missed)
+            if len(found) == count:
+                break
+        for one in found:
+            one.patient = 0 if len(patients) == 1 else one.patient
         return found, tokens
     result: dict[int | None, Found] = {}
     for one in found:
