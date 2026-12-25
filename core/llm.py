@@ -42,7 +42,7 @@ def generate(state: Question) -> Question:
     text, finish, usage = "", None, None
     stream = client().chat.completions.create(
         model=model_name(),
-        max_tokens=MAX_TOKENS,
+        max_tokens=state["context"].get("limit", MAX_TOKENS),
         temperature=0,
         reasoning_effort="none",
         stream=True,

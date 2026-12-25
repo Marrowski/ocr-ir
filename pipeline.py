@@ -14,6 +14,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 from pydantic import BaseModel, BeforeValidator, Field, ValidationError, ValidationInfo, field_validator, model_validator
 
+import columns
 import ruling
 from core import add_tokens, merge
 from core.llm import ModelError, TooLong, ask
@@ -31,6 +32,7 @@ CYRILLIC = r"[\u0400-\u04ff]"
 ARROW_ENDS = {"⊥", "⟂", "≠", "±", "┴", "+", "|", "↧", "T", "L"}
 IMAGE_PIXELS = 1_000_000
 DOCUMENT_CHARS = 24_000
+PIECE_TOKENS = 2_500
 
 Box = tuple[float, float, float, float]
 WHOLE: Box = (0, 0, 1000, 1000)
@@ -490,6 +492,11 @@ READ_PAGE = f"""Transcribe this page as an ordered list of blocks. {{views}} Rep
 
 {RULES}"""
 
+PIECE_VIEW = (
+    "The image is part {number} of {count} of a page, cut out and enlarged. Every printed line starts a new line of text. "
+    "Write a line that cannot be read as [illegible]: never repeat a line and never fill in a word from memory. "
+)
+
 READ_TABLE = f"""The image shows a table{{title}}, possibly with a little of its surroundings. Transcribe only this table. Reply with JSON in this form:
 {{{{"columns": {{{{"1": "...", "2": "...", "3": "..."}}}}, "rows": [{{{{"1": "...", "3": "..."}}}}, ...]}}}}
 
@@ -755,10 +762,39 @@ def sheets_to_read(state: State):
     return jobs or "sheets_read"
 
 
-def read_sheet(job: Job) -> State:
-    page, part, emit = job["page"], job["part"], get_stream_writer()
-    emit({"type": "reading", "page": page, "part": part})
-    image = rendered(page, job["box"])
+def on_page(piece: Box, box: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x1, y1, x2, y2 = (round(side) for side in inside(piece, box))
+    x1, y1 = min(x1, 999), min(y1, 999)
+    return x1, y1, max(x2, x1 + 1), max(y2, y1 + 1)
+
+
+def enlarged(image: np.ndarray) -> np.ndarray:
+    height, width = image.shape[:2]
+    scale = (IMAGE_PIXELS / (height * width)) ** 0.5
+    return cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC) if scale > 1 else image
+
+
+def read_piece(image: np.ndarray, views: list[str]) -> tuple[PageLayout, list[int]]:
+    for view in views[:-1]:
+        try:
+            return ask(PageLayout, READ_PAGE.format(views=view), image, divisible=True, limit=PIECE_TOKENS)
+        except ModelError:
+            continue
+    return ask(PageLayout, READ_PAGE.format(views=views[-1]), image, divisible=True, limit=PIECE_TOKENS)
+
+
+def read_columns(page: int, box: Box, pieces: list[columns.Piece]) -> tuple[PageLayout, list[int]]:
+    title, blocks, total = "", [], [0, 0]
+    for number, (place, column) in enumerate(pieces, 1):
+        view = PIECE_VIEW.format(number=number, count=len(pieces))
+        layout, tokens = read_piece(enlarged(rendered(page, inside(box, place))), [view, ""] if column else ["", view])
+        total = add_tokens(total, tokens)
+        title = title or layout.title
+        blocks += [block if block.type == "text" else block.model_copy(update={"box": on_page(place, block.box)}) for block in layout.blocks]
+    return PageLayout(title=title, blocks=blocks), total
+
+
+def read_whole(image: np.ndarray) -> tuple[PageLayout, list[int]]:
     height, width = image.shape[:2]
     count = min(PAGE_BANDS, round(height * width / IMAGE_PIXELS))
     bands, views = [], ""
@@ -770,8 +806,21 @@ def read_sheet(job: Job) -> State:
             f"Image 1 is the whole page. Images 2 to {count + 1} show the same page enlarged, from top to bottom, with a small overlap: "
             "read the text there, but write everything only once and give boxes relative to image 1. "
         )
+    return ask(PageLayout, READ_PAGE.format(views=views), image, *bands)
+
+
+def read_sheet(job: Job) -> State:
+    page, part, emit = job["page"], job["part"], get_stream_writer()
+    emit({"type": "reading", "page": page, "part": part})
+    image = rendered(page, job["box"])
+    pieces = columns.find(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
     try:
-        layout, tokens = ask(PageLayout, READ_PAGE.format(views=views), image, *bands)
+        try:
+            layout, tokens = read_columns(page, job["box"], pieces) if pieces else read_whole(image)
+        except TooLong:
+            if not pieces:
+                raise
+            layout, tokens = read_whole(image)
     except ModelError as error:
         emit({"type": "sheet_error", "page": page, "part": part, "message": str(error)})
         return {}

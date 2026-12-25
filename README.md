@@ -43,7 +43,7 @@ IR stands for intermediate representation: the full text and tables of a documen
 
 | Step | What happens | Uses the model |
 |---|---|---|
-| 1. IR extraction | Reads the text and tables of every page | yes |
+| 1. IR extraction | Reads the text and tables of every page. A page with two dense columns of text is cut into pieces, column by column, and every piece is read enlarged | yes |
 | 2. Clinic extraction | Finds the clinic fields in the approved text | yes |
 | 3. Patient extraction | Finds the patient fields, each patient's clinic and the fields of the document itself | yes |
 | 4. Specimen extraction | Lists every oocyte, embryo, sperm sample and fetus page by page, then finds the patient and the fields of each one | yes |
@@ -318,6 +318,7 @@ value are separate rows; nothing is overwritten.
 | `engine.py` | Database connections and the stored state of the graph |
 | `storage.py` | Uploaded files on disk |
 | `ruling.py` | Finds lines, cells and arrows in tables |
+| `columns.py` | Finds dense columns of text on a page and divides them into pieces to read |
 | `matching.py` | Matching rules |
 | `db.py` | PostgreSQL access |
 | `schema.sql` | Database tables, applied at every start |
