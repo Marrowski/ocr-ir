@@ -16,7 +16,7 @@ from pydantic import BaseModel, BeforeValidator, Field, ValidationError, Validat
 
 import ruling
 from core import add_tokens, merge
-from core.llm import ModelError, ask
+from core.llm import ModelError, TooLong, ask
 from matching import Field as Wanted, identifies, same_in_document, squash
 
 SPLIT_FILES = False
@@ -409,6 +409,36 @@ class FoundSpecimens(BaseModel):
         return self
 
 
+def short(value):
+    return value if value is None or isinstance(value, dict) else {"value": value}
+
+
+class FoundInGroup(BaseModel):
+    patient: int | None = None
+    page: int | None = None
+    fields: dict[int, Annotated[FieldValue | None, BeforeValidator(short)]] = {}
+
+    @model_validator(mode="after")
+    def stand_in_the_document(self, info: ValidationInfo):
+        context = {**info.context, "last_attempt": info.context.get("last_attempt") or info.context.get("attempt", 1) > 1}
+        if self.page not in context["pages"]:
+            self.page = min(context["pages"]) if len(context["pages"]) == 1 else None
+        given = {n: self.fields.get(n) or FieldValue() for n in range(1, len(context["wanted"]) + 1)}
+        self.fields = checked_fields(given, context)
+        for value in self.fields.values():
+            value.page = (value.page or self.page) if value.value else None
+        count = context["patients"]
+        if self.patient is not None and not 1 <= self.patient <= count:
+            if count and not context["last_attempt"]:
+                raise ValueError(f'"patient" must be a number from 1 to {count}, or null')
+            self.patient = None
+        return self
+
+
+class FoundGroup(BaseModel):
+    found: list[FoundInGroup]
+
+
 class TextPart(BaseModel):
     type: Literal["text"]
     text: str
@@ -619,6 +649,32 @@ Give one entry for each of the numbers {numbers}, and for no other number.
   - No specimen at all.
 
 {rest}"""
+
+FIND_GROUP = """This is about one kind of data in the document, called "{name}"{hint}. All fields below belong to it.
+{about}
+
+These fields are wanted, the number comes first:
+{fields}
+
+Reply with the JSON object only, all on one line, with an entry for every field number:
+{reply}
+
+- Copy each value exactly as it is written in the document, with its unit if there is one and no other field asks for the unit. The names of the fields can be in another language than the document, or be written differently or shortened there.
+- Give null if the document does not state a field: that is normal. Never guess, calculate or conclude a value, and do not take the value of a similar field instead.
+- For a field marked [date] give the date as written and the same day as YYYY-MM-DD: {{"value": "12/7/18", "iso": "2018-12-07"}}. In American documents the month comes first. Give null if the year is missing.
+- For a field marked [integer] or [decimal] copy only the number, without its unit. Give null if there is no such number.
+- For a field marked [several] give a list if there are different values: ["...", "..."].
+- "[x]" marks a chosen option, "[ ]" one that was not chosen: give the text of the chosen option.
+- "page": the page the data stand on."""
+
+ONE_IN_GROUP = """- "found" has {one}. Gather in it what all pages say. Give an empty list if the document has none of these data."""
+SEVERAL_IN_GROUP = """- "found" has one entry for each item of this kind: for every row of a table or list that holds them, to the last one, and for every one described in the text, in the order of the document.
+- Never mix items: a value belongs to the item whose row or description it stands in. A value that is given once for all of them, such as a common date, belongs to each.
+- An item that is repeated on another page is one entry. An empty row or a printed form without values is none. Give an empty list if the document has no such item."""
+
+WHOSE = """The document is about these patients:
+{patients}
+"patient" is the number of the patient the data belong to: the one in the same row, on the same form or named above. Give null if the document does not show it."""
 
 ONLY_REPLY = """Reply with the JSON object only, all on one line:
 {reply}"""
@@ -1136,11 +1192,69 @@ def find_fields(owner: str, title: str, sheets: list[SheetText], fields: list[Wa
     return result, total
 
 
+def halves(sheets: list[SheetText]) -> tuple[list[SheetText], list[SheetText]] | None:
+    if len(sheets) > 1:
+        middle = len(sheets) // 2
+        return sheets[:middle], sheets[middle:]
+    sheet = sheets[0]
+    if len(sheet.blocks) > 1:
+        middle = len(sheet.blocks) // 2
+        return tuple([sheet.model_copy(update={"blocks": blocks})] for blocks in (sheet.blocks[:middle], sheet.blocks[middle:]))
+    block = sheet.blocks[0] if sheet.blocks else None
+    key = "rows" if block and block.type == "table" else "text"
+    lines = [] if block is None else block.rows if key == "rows" else block.text.split("\n")
+    if len(lines) < 2:
+        return None
+    middle, whole = len(lines) // 2, (lambda part: part) if key == "rows" else "\n".join
+    return tuple([sheet.model_copy(update={"blocks": [block.model_copy(update={key: whole(part)})]})] for part in (lines[:middle], lines[middle:]))
+
+
+def find_group(group: dict, title: str, sheets: list[SheetText], fields: list[Wanted], patients: list[str]) -> tuple[list[Found], list[int]]:
+    choice, several = len(patients) > 1, group["multiple"]
+    about = SEVERAL_IN_GROUP if several else ONE_IN_GROUP.format(one="one entry for each patient who has such data" if choice else "one entry")
+    if choice:
+        about += "\n\n" + WHOSE.format(patients="\n".join(f"{n}. {name or '(no name)'}" for n, name in enumerate(patients, 1)))
+    reply = '{"found": [{' + '"patient": 1, ' * choice + '"page": 1, "fields": {"1": "...", "2": null}}]}'
+    question = FIND_GROUP.format(name=group["name"], hint=f" ({group['hint']})" if group["hint"] else "", about=about, fields=listing(fields), reply=reply)
+
+    def look(part: list[SheetText]) -> tuple[list[Found], list[int]]:
+        text, smaller = "\n\n".join(map(sheet_text, part)), halves(part)
+        if len(text) <= DOCUMENT_CHARS or not smaller:
+            try:
+                answer, tokens = ask(
+                    FoundGroup, DOCUMENT.format(title=title, text=text) + question, text=f"{title}\n{text}", wanted=fields,
+                    pages={sheet.page for sheet in part}, patients=len(patients) if choice else 0, divisible=bool(smaller),
+                )
+                found = [Found([one.fields[n] for n in sorted(one.fields)], None, one.patient and one.patient - 1, None, one.page) for one in answer.found]
+                return [one for one in found if any(value.value for value in one.values)], tokens
+            except TooLong:
+                if not smaller:
+                    raise
+        (first, used), (second, more) = map(look, smaller)
+        seen = [(one.patient, [value.value for value in one.values]) for one in first]
+        return first + [one for one in second if (one.patient, [value.value for value in one.values]) not in seen], add_tokens(used, more)
+
+    found, tokens = look(sheets) if sheets else ([], [0, 0])
+    if len(patients) == 1:
+        for one in found:
+            one.patient = 0
+    if several:
+        return found, tokens
+    result: dict[int | None, Found] = {}
+    for one in found:
+        same = result.setdefault(one.patient, one)
+        if same is not one:
+            for field, old, value in zip(fields, same.values, one.values):
+                merged(field, old, value)
+    return list(result.values()) or [Found([FieldValue() for _ in fields], patient=0 if len(patients) == 1 else None)], tokens
+
+
 class Extraction(TypedDict, total=False):
+    groups: list[dict]
     title: str
     sheets: list[SheetText]
     fields: list[Wanted]
-    step: Literal["clinic", "patient", "specimen"]
+    step: Literal["clinic", "patient", "specimen", "group"]
     clinics: list[str]
     patients: list[str]
     found: Annotated[dict[str, list[dict]], merge]
@@ -1184,6 +1298,17 @@ def find_specimen(state: Extraction) -> Extraction:
     return find_owner(state, "specimen")
 
 
+def find_groups(state: Extraction) -> Extraction:
+    write, entries = get_stream_writer(), []
+    for group in state["groups"]:
+        fields = [field for field in state["fields"] if field.group_id == group["id"]]
+        write({"type": "finding", "owner": "group", "name": group["name"]})
+        found, tokens = find_group(group, state["title"], state["sheets"], fields, state["patients"])
+        write({"type": "fields", "owner": "group", "tokens": tokens})
+        entries += [{**plain(fields, one), "group": group["id"]} for one in found]
+    return {"found": {"group": entries}}
+
+
 def find_document(state: Extraction) -> Extraction:
     return find_owner(state, "document")
 
@@ -1193,7 +1318,9 @@ _extract.add_node(find_clinic)
 _extract.add_node(find_patient)
 _extract.add_node(find_document)
 _extract.add_node(find_specimen)
-_extract.add_conditional_edges(START, lambda state: f"find_{state['step']}", ["find_clinic", "find_patient", "find_specimen"])
+_extract.add_node("find_group", find_groups)
+_extract.add_edge("find_group", END)
+_extract.add_conditional_edges(START, lambda state: f"find_{state['step']}", ["find_clinic", "find_patient", "find_specimen", "find_group"])
 _extract.add_edge("find_clinic", END)
 _extract.add_edge("find_specimen", END)
 _extract.add_edge("find_patient", "find_document")

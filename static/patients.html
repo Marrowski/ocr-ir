@@ -130,6 +130,12 @@ async function showOne(id) {
         make("div", "", ...one.sources.map(({ document, page }) => make("div", "", source(dated[document]), page ? `, стор. ${page}` : ""))),
       ]))),
     ] : []),
+    ...patient.groups.flatMap(group => [
+      make("h2", "", group.entries.length > 1 ? `${group.name} (${group.entries.length})` : group.name),
+      make("div", "wide", table([...group.columns, "Звідки"], group.entries.map(one => [
+        ...one.values, make("div", "", ...one.sources.map(({ document, page }) => make("div", "", source(dated[document]), page ? `, стор. ${page}` : ""))),
+      ]))),
+    ]),
     make("h2", "", `Документи (${patient.documents.length})`),
     ...patient.documents.map(record => documentBox(
       { ...record, patient, facts: [], candidates: [] },

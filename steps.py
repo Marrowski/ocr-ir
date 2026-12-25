@@ -21,6 +21,8 @@ class State(pipeline.State, ReviewState, total=False):
     patients: list[list[dict]]
     fields: list[list[dict]]
     specimens: list[list[dict]]
+    groups: list[list[dict]]
+    group_list: list[dict]
     clinic_choices: list[list[dict]]
     patient_choices: list[list[dict]]
     records: list[list[dict]]
@@ -42,6 +44,7 @@ class Entry(BaseModel):
     key: str
     clinic: str | None = None
     patient: str | None = None
+    group: int | None = None
     kind: Literal[tuple(pipeline.KINDS)] | None = None
     page: int | None = None
     moved: bool = False
@@ -102,6 +105,25 @@ def keep_typed(old: list[dict], fresh: list[dict], link: str, known: set[str]) -
     if specimens:
         return result + [entry if entry["patient"] in known else {**entry, "patient": None} for entry in typed]
     return [entry for entry in result if not typed or filled(entry) or not entry["fields"]] + typed
+
+
+def keep_in_group(old: list[dict], fresh: list[dict], group: dict, known: set[str]) -> list[dict]:
+    old = [entry for entry in old if entry["group"] == group["id"]]
+    if group["multiple"]:
+        return keep_typed(old, fresh, "patient", known)
+    result, single = [], len(old) == len(fresh) == 1
+    for entry in fresh:
+        before = next((one for one in old if single or one["patient"] == entry["patient"]), None)
+        if before is None:
+            result.append(entry)
+            continue
+        old.remove(before)
+        typed = {field["id"]: field for field in before["fields"] if field["edited"] and field["value"].strip()}
+        kept = {"patient": before["patient"], "moved": True} if before["moved"] and before["patient"] in known else {}
+        result.append({**entry, "key": before["key"], **kept, "fields": [typed.get(field["id"], field) for field in entry["fields"]]})
+    typed = [entry for entry in old if any(field["edited"] and field["value"].strip() for field in entry["fields"])]
+    result = [entry for entry in result if not typed or filled(entry)]
+    return result + [entry if entry["patient"] in known else {**entry, "patient": None} for entry in typed]
 
 
 def documents_of(state: State) -> list[dict]:
@@ -166,6 +188,8 @@ def replaced(state: State) -> dict | None:
         for owner, key in (("clinic", "clinics"), ("patient", "patients"), ("document", "fields"), ("specimen", "specimens"))
         for found in state[key] for entry in found
     ]
+    names = {group["id"]: group["name"] for group in state.get("group_list", [])}
+    entries += [("group", names[entry["group"]], facts(entry)) for found in state.get("groups", []) for entry in found if entry["group"] in names]
     old, fresh = state.get("saved"), db.replaced(state["hash"], upload_id(), entries)
     return {**fresh, "replace": bool(old and old["replace"] and old["at"] == fresh["at"])} if fresh else None
 
@@ -186,11 +210,15 @@ def stored(state: State) -> list[list[dict]]:
         place = {clinic["key"]: n for n, clinic in enumerate(state["clinics"][index])}
         people = {patient["key"]: n for n, patient in enumerate(state["patients"][index])}
         specimens = [db.Specimen(entry["kind"], facts(entry), people.get(entry["patient"]), entry["page"]) for entry in state["specimens"][index]]
+        groups = [
+            db.Grouped(entry["group"], facts(entry), people.get(entry["patient"]), entry["page"])
+            for found in state.get("groups", [])[index : index + 1] for entry in found
+        ]
         own = [fact for entry in state["fields"][index] for fact in facts(entry)]
         content = [pipeline.SheetText.model_validate(sheet).model_dump(mode="json") for sheet in document["sheets"]]
         result.append(db.save(
             state["hash"], state["name"], document["first"], document["last"], document["title"], content, own,
-            approved("clinic", index, {}), approved("patient", index, place), specimens, **seen,
+            approved("clinic", index, {}), approved("patient", index, place), specimens, groups, **seen,
         ))
     return result
 
@@ -309,6 +337,48 @@ class ExtractStep(DocumentStep):
         return not self.may_be_empty and not any(entry["fields"] for key in self.accepts for found in state[key] for entry in found)
 
 
+class GroupStep(ExtractStep):
+    @property
+    def slow(self) -> bool:
+        return any(field.owner == "group" for field in db.wanted())
+
+    def run(self, state, write):
+        wanted = [field for field in db.wanted() if field.owner == "group"]
+        groups = db.wanted_groups(wanted)
+        results = []
+        for index, document in enumerate(documents_of(state) if groups else []):
+            write({"type": "document", "index": index})
+            linked = self.linked(state, index)
+            answer = pipeline.extract_graph.invoke({
+                "step": self.name, "title": document["title"], "fields": wanted, "groups": groups, "patients": [patient_name(entry) for entry in linked],
+                "sheets": [pipeline.SheetText.model_validate(sheet) for sheet in document["sheets"]],
+            })
+            fresh = [
+                {
+                    **entry, "key": uuid.uuid4().hex, "moved": False, "patient": None if entry["patient"] is None else linked[entry["patient"]]["key"],
+                    "fields": [{**field, "edited": False} for field in entry["fields"]],
+                }
+                for entry in answer["found"][self.name]
+            ]
+            old, known = (state.get("groups") or [])[index : index + 1], {entry["key"] for entry in linked}
+            results.append([
+                entry for group in groups
+                for entry in keep_in_group(old[0] if old else [], [one for one in fresh if one["group"] == group["id"]], group, known)
+            ])
+        columns = ("id", "name", "type", "role", "multiple")
+        listed = [{**group, "fields": [{key: getattr(field, key) for key in columns} for field in wanted if field.group_id == group["id"]]} for group in groups]
+        return {"groups": results or [[] for _ in state["documents"]], "group_list": listed}
+
+    def check(self, state, values):
+        update, known = super().check(state, values), {group["id"] for group in state.get("group_list", [])}
+        if any(entry["group"] not in known for found in update.get("groups", []) for entry in found):
+            raise Refused("Такої групи в документі немає. Витягніть дані ще раз.")
+        return update
+
+    def nothing_to_review(self, state):
+        return not state["group_list"]
+
+
 class MatchStep(DocumentStep):
     in_turn = True
     accepts = frozenset({"choices"})
@@ -409,6 +479,7 @@ ALL = (
     ExtractStep("clinic", "extract_clinic", {"clinic": "clinics"}),
     ExtractStep("patient", "extract_patient", {"patient": "patients", "document": "fields"}, parent="clinic"),
     ExtractStep("specimen", "extract_specimen", {"specimen": "specimens"}, parent="patient", may_be_empty=True, in_turn=True),
+    GroupStep("group", "extract_group", {"group": "groups"}, parent="patient", may_be_empty=True, in_turn=True),
     CLINIC_MATCH,
     SavingMatchStep("patient_match", "match_patient", "patient", earlier=(CLINIC_MATCH,)),
 )

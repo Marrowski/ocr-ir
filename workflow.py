@@ -3,6 +3,7 @@ from typing import Any
 
 import psycopg
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.graph import END
 
 import pipeline
 import steps
@@ -13,7 +14,7 @@ __all__ = ["ACCEPTED", "RESULTS", "STEPS", "Refused", "Workflow", "serializer"]
 
 STEPS = tuple(step.name for step in steps.ALL)
 ACCEPTED = tuple(sorted({key for step in steps.ALL for key in step.accepts}))
-RESULTS = ("clinics", "patients", "fields", "specimens", "clinic_choices", "patient_choices", "records", "saved")
+RESULTS = ("clinics", "patients", "fields", "specimens", "groups", "group_list", "clinic_choices", "patient_choices", "records", "saved")
 
 
 def serializer() -> JsonPlusSerializer:
@@ -40,6 +41,15 @@ class Workflow(Flow):
         if not step.in_turn:
             turns.leave(thread)
         yield from super().move(thread, step, target, update, context)
+
+    def adapt(self, thread: str) -> None:
+        snapshot, step = self.snapshot(thread), self.steps["group"]
+        at, state = self.order.index(step.name), snapshot.values
+        if not state or "group_list" in state or state["passed"] < at or {step.wait_node, step.node, step.review_node} & set(snapshot.next):
+            return
+        finished = state["passed"] == len(self.order) - 1 and not snapshot.next
+        update = {"passed": len(self.order), "go": END, "groups": [[] for _ in state["documents"]], "group_list": []} if finished else {"passed": at, "go": step.node}
+        self.graph.update_state(self.config(thread), update, as_node="route")
 
     def view(self, thread: str, working: bool = False) -> dict[str, Any]:
         snapshot = self.known(thread)

@@ -163,6 +163,12 @@ p.note { margin: 14px 0 0; color: var(--ink); font-size: 14px; padding: 10px 14p
 .choices legend { padding: 0; font-weight: 600; font-size: 14px; }
 .choices .belongs { margin: 4px 0 0; font-size: 14px; }
 .owner .doubt { grid-column: 2 / -1; color: var(--warn); font-size: 13px; }
+.rows { margin-top: 8px; overflow-x: auto; }
+.rows table { width: 100%; border-collapse: collapse; }
+.rows th, .rows td { min-width: 110px; padding: 4px; border: 1px solid var(--line); text-align: left; vertical-align: top; font-size: 14px; }
+.rows th { padding: 6px 8px; font-weight: 600; }
+.rows .short { min-width: 0; width: 1%; white-space: nowrap; }
+.rows .doubt { padding: 2px 4px; }
 .owner p, .hint { margin: 10px 0 0; color: var(--muted); font-size: 14px; }
 .person { margin-top: 10px; }
 .choices { display: grid; gap: 2px; margin: 10px 0 0; padding: 0; border: 0; }
@@ -252,6 +258,7 @@ th { background: var(--desk); font-weight: 600; }
     <section class="step" id="clinic"><div class="body"></div></section>
     <section class="step" id="patient"><div class="body"></div></section>
     <section class="step" id="specimen"><div class="body"></div></section>
+    <section class="step" id="group"><div class="body"></div></section>
     <section class="step" id="clinic_match"><div class="body"></div></section>
     <section class="step" id="patient_match"><div class="body"></div></section>
   </div>
@@ -266,12 +273,12 @@ const el = (tag, className, text) => {
   if (text !== undefined) node.textContent = text;
   return node;
 };
-const OWNERS = { clinic: "Клініка", patient: "Пацієнт", document: "Документ", specimen: "Спецімени" };
+const OWNERS = { clinic: "Клініка", patient: "Пацієнт", document: "Документ", specimen: "Спецімени", group: "Інші дані" };
 const STEPS = {
-  read: "Витягування IR", clinic: "Екстракція клініки", patient: "Екстракція пацієнта", specimen: "Екстракція спеціменів", clinic_match: "Матчинг клініки", patient_match: "Матчинг пацієнта",
+  read: "Витягування IR", clinic: "Екстракція клініки", patient: "Екстракція пацієнта", specimen: "Екстракція спеціменів", group: "Екстракція інших даних", clinic_match: "Матчинг клініки", patient_match: "Матчинг пацієнта",
 };
 const ORDER = Object.keys(STEPS);
-const LOOKS_FOR = { clinic: ["clinic"], patient: ["patient", "document"], specimen: ["specimen"] };
+const LOOKS_FOR = { clinic: ["clinic"], patient: ["patient", "document"], specimen: ["specimen"], group: ["group"] };
 const MATCHES = { clinic_match: "clinic", patient_match: "patient" };
 const STATUSES = { pending: "Pending", work: "In progress", review: "Waiting for review", done: "Completed", waiting: "У черзі", error: "Помилка" };
 
@@ -382,7 +389,7 @@ function adopt(current, given) {
   });
   Object.assign(current, {
     name, model, queued, started, tokens, times, documents, passed, ready: statuses[now] === "review", waiting: statuses[now] === "waiting", ahead: given.ahead || [], errors: error ? { [now]: error } : {}, notes: note ? { [now]: note } : {}, people: records,
-    fields: documents.map((_, i) => ({ clinic: given.clinics[i] || [], patient: given.patients[i] || [], document: given.fields[i] || [], specimen: given.specimens[i] || [] })),
+    fields: documents.map((_, i) => ({ clinic: given.clinics[i] || [], patient: given.patients[i] || [], document: given.fields[i] || [], specimen: given.specimens[i] || [], group: given.groups[i] || [] })), groups: given.group_list,
     choices: { clinic: given.clinic_choices, patient: given.patient_choices }, saved: given.saved?.at ? given.saved : null,
   });
   current.drawn++;
@@ -407,6 +414,7 @@ const describe = {
   clinic: () => describeFields("clinic", "Модель шукає клініку в підтвердженому тексті"),
   patient: () => describeFields("patient", "Модель шукає пацієнта в підтвердженому тексті"),
   specimen: () => describeSpecimens(),
+  group: () => describeGroups(),
   clinic_match: () => describeMatch("clinic_match", "Пошук цієї клініки в базі"),
   patient_match: () => doc.passed === ORDER.length ? { sum: "Документ збережено в базі", again: ["Знайти ще раз", () => again("patient_match")] }
     : describeMatch("patient_match", doc.people.length ? "У базі збережено попередню версію" : "Пошук цього пацієнта в базі та збереження документа"),
@@ -429,6 +437,17 @@ function describeSpecimens() {
   return {
     sum: reached("specimen") ? sum : "Модель шукає яйцеклітини, ембріони, сперму та плід",
     start: ["Знайти спецімени", () => start("specimen")], again: ["Знайти знову", () => again("specimen")],
+  };
+}
+
+function describeGroups() {
+  const all = doc.documents.flatMap((_, index) => entriesOf(index, "group").filter(filled).map(entry => ({ entry, index })));
+  const lost = all.filter(({ entry, index }) => !patientOf(index, entry)).length;
+  const counts = doc.groups.map(group => [group.name, all.filter(({ entry }) => entry.group === group.id).length]).filter(([, count]) => count);
+  const sum = !doc.groups.length ? "Адмін не створив груп із полями" : (counts.map(([name, count]) => `${name}: ${count}`).join(", ") || "У документі їх не знайдено") + (lost ? `. Без пацієнта: ${lost}` : "");
+  return {
+    sum: reached("group") ? sum : "Модель шукає дані груп, які створив адмін",
+    start: ["Знайти дані", () => start("group")], again: ["Знайти знову", () => again("group")],
   };
 }
 
@@ -481,6 +500,7 @@ const frames = Object.fromEntries(Object.entries(STEPS).map(([name, title], inde
   bar.append(heading, badge, sum, time, buttons);
   section.prepend(bar);
   const item = el("li"), link = el("button", "", `${index + 1}. ${title}`);
+  link.title = title;
   link.onclick = () => goTo(name);
   const status = el("small");
   link.append(status);
@@ -745,7 +765,12 @@ const hasClinics = index => entriesOf(index, "clinic").some(filled);
 
 const called = entry => entry.fields.filter(field => field.identify && field.type === "varchar").map(field => field.value.trim()).filter(Boolean).join(" ")
   || entry.fields.find(field => field.value.trim())?.value.trim() || "";
-const numbered = (index, owner, n) => owner === "specimen" ? `${KINDS[entriesOf(index, owner)[n].kind][0]} (${n + 1})` : OWNERS[owner] + (entriesOf(index, owner).length > 1 ? ` ${n + 1}` : "");
+const groupOf = entry => doc.groups.find(group => group.id === entry.group);
+function groupTitle(index, n) {
+  const entries = entriesOf(index, "group"), group = groupOf(entries[n]), same = entries.filter(one => one.group === group.id);
+  return group.name + (same.length > 1 ? ` (${same.indexOf(entries[n]) + 1})` : "");
+}
+const numbered = (index, owner, n) => owner === "group" ? groupTitle(index, n) : owner === "specimen" ? `${KINDS[entriesOf(index, owner)[n].kind][0]} (${n + 1})` : OWNERS[owner] + (entriesOf(index, owner).length > 1 ? ` ${n + 1}` : "");
 const clinicOf = (index, entry) => entriesOf(index, "clinic").find(clinic => clinic.key === entry.clinic);
 const patientOf = (index, entry) => entriesOf(index, "patient").find(patient => patient.key === entry.patient);
 const patientName = (index, patient) => called(patient) || `${numbered(index, "patient", entriesOf(index, "patient").indexOf(patient))} без імені`;
@@ -755,10 +780,11 @@ function ownerBoxes(of, index, owner) {
   const working = abort && step === of, now = working && doc.finding?.index === index && doc.finding.owner === owner;
   if (working) {
     const box = el("div", "owner"), heading = el("h3", "", OWNERS[owner]);
-    heading.append(" ", el("span", "", now ? "шукаю…" : "у черзі"));
+    heading.append(" ", el("span", "", now ? `шукаю${doc.finding.name ? `: ${doc.finding.name}` : ""}…` : "у черзі"));
     box.append(heading);
     return [box];
   }
+  if (owner === "group") return doc.groups.length ? doc.groups.flatMap(group => groupBoxes(of, index, group)) : [el("p", "hint", "Груп із полями ще немає. Їх створює адмін.")];
   const entries = entriesOf(index, owner), boxes = entries.map((_, n) => entryBox(of, index, owner, n));
   if (owner === "specimen" && !abort) {
     if (!entries.length) boxes.push(el("p", "hint", "У документі не знайдено жодного спецімена. Якщо він є, додайте його вручну."));
@@ -780,6 +806,100 @@ function ownerBoxes(of, index, owner) {
   return boxes;
 }
 
+function groupBoxes(of, index, group) {
+  const entries = entriesOf(index, "group"), own = entries.flatMap((entry, n) => entry.group === group.id ? [n] : []), patients = entriesOf(index, "patient");
+  const boxes = group.multiple ? [groupTable(of, index, group, own)] : own.map(n => entryBox(of, index, "group", n));
+  if (!group.multiple && !own.length) {
+    const box = el("div", "owner");
+    box.append(el("h3", "", group.name), el("p", "", "У документі таких даних не знайдено."));
+    boxes.push(box);
+  }
+  if (!abort && (group.multiple || own.length < Math.max(patients.length, 1))) {
+    const more = el("button", "add", group.multiple ? `Додати рядок: ${group.name}` : `Додати: ${group.name}`);
+    const free = patients.filter(patient => group.multiple || !own.some(n => entries[n].patient === patient.key));
+    more.onclick = () => changeEntries(of, () => entries.splice(own.length ? own.at(-1) + 1 : entries.length, 0, {
+      key: crypto.randomUUID(), moved: true, clinic: null, patient: free.length === 1 ? free[0].key : null, group: group.id, kind: null, page: null,
+      fields: group.fields.map(({ id, name, type, multiple }) => ({ id, name, type, multiple, identify: false, value: "", page: null, edited: false })),
+    }));
+    boxes.push(more);
+  }
+  return boxes;
+}
+
+function peopleSelect(of, index, entry, doubt) {
+  const people = el("select");
+  people.append(new Option("Не вибрано", ""), ...entriesOf(index, "patient").map(patient => new Option(patientName(index, patient), patient.key)));
+  people.value = patientOf(index, entry) ? entry.patient : "";
+  people.disabled = !!abort;
+  doubt.hidden = !!people.value;
+  people.onchange = () => {
+    Object.assign(entry, { patient: people.value || null, moved: true });
+    doubt.hidden = !!people.value;
+    back(of);
+  };
+  return people;
+}
+
+function fieldInput(of, field, doubt) {
+  const value = el("textarea");
+  value.rows = 1;
+  value.value = field.value;
+  if (field.multiple) value.title = "Може бути кілька значень: кожне з нового рядка";
+  const check = () => { doubt.textContent = doubtOf(field); doubt.hidden = !doubt.textContent; };
+  check();
+  value.oninput = () => {
+    Object.assign(field, { value: value.value, edited: true });
+    check();
+    back(of);
+  };
+  return value;
+}
+
+function groupTable(of, index, group, own) {
+  const box = el("div", "owner"), entries = entriesOf(index, "group"), heading = el("h3", "", group.name);
+  heading.append(" ", el("span", "", own.length ? `рядків: ${own.length}` : ""));
+  box.append(heading);
+  if (!own.length) {
+    box.append(el("p", "", "У документі таких даних не знайдено."));
+    return box;
+  }
+  const whose = entriesOf(index, "patient").length > 1 || own.some(n => !patientOf(index, entries[n]));
+  const wide = el("div", "rows"), table = el("table"), head = table.createTHead().insertRow(), body = table.createTBody();
+  for (const text of [...(whose ? ["Пацієнт"] : []), ...group.fields.map(field => field.name), "Стор."]) head.append(el("th", "", text));
+  head.lastChild.className = "short";
+  if (!abort) head.append(el("th", "short"));
+  own.forEach((n, at) => {
+    const entry = entries[n], row = body.insertRow(), where = el("td", "short");
+    if (whose) {
+      const doubt = el("div", "doubt", "Виберіть пацієнта"), people = peopleSelect(of, index, entry, doubt);
+      people.setAttribute("aria-label", `Пацієнт, рядок ${at + 1}`);
+      row.insertCell().append(people, doubt);
+    }
+    for (const { id, name } of group.fields) {
+      const cell = row.insertCell(), field = entry.fields.find(one => one.id === id);
+      if (!field) continue;
+      const doubt = el("div", "doubt"), value = fieldInput(of, field, doubt);
+      value.disabled = !!abort;
+      value.setAttribute("aria-label", `${name}, рядок ${at + 1}`);
+      cell.append(value, doubt);
+    }
+    if (entry.page) where.append(pageButton(entry.page));
+    row.append(where);
+    if (abort) return;
+    const remove = el("button", "small", "Прибрати"), last = el("td", "short");
+    remove.setAttribute("aria-label", `Прибрати рядок ${at + 1}: ${group.name}`);
+    remove.onclick = () => {
+      if (filled(entry) && !confirm(`Прибрати рядок ${at + 1} з «${group.name}»?`)) return;
+      changeEntries(of, () => entries.splice(entries.indexOf(entry), 1));
+    };
+    last.append(remove);
+    row.append(last);
+  });
+  wide.append(table);
+  box.append(wide);
+  return box;
+}
+
 function changeEntries(name, change) {
   change();
   doc.drawn++;
@@ -799,7 +919,7 @@ function entryBox(of, index, owner, at) {
   const entries = entriesOf(index, owner), entry = entries[at], found = entry.fields;
   const box = el("div", "owner"), heading = el("h3", "", numbered(index, owner, at));
   box.append(heading);
-  if ((entries.length > 1 || owner === "specimen") && !abort) {
+  if ((entries.length > 1 || owner === "specimen" || owner === "group") && !abort) {
     const remove = el("button", "small", "Прибрати");
     remove.setAttribute("aria-label", `Прибрати: ${numbered(index, owner, at)}`);
     remove.onclick = () => {
@@ -808,7 +928,7 @@ function entryBox(of, index, owner, at) {
     };
     heading.append(" ", remove);
   }
-  if (owner === "specimen" && entry.page) heading.append(" ", pageButton(entry.page));
+  if ((owner === "specimen" || owner === "group") && entry.page) heading.append(" ", pageButton(entry.page));
   if (!found.length && owner !== "specimen") {
     box.append(el("p", "", "Полів ще немає. Їх створює адмін."));
     return box;
@@ -816,8 +936,8 @@ function entryBox(of, index, owner, at) {
   const set = el("fieldset");
   set.disabled = !!abort;
   if (owner === "specimen") {
-    const what = el("label", "", "Що це"), kinds = el("select"), whose = el("label", "", "Чий це спецімен"), people = el("select");
-    const doubt = el("div", "doubt", "У документі не видно, якого пацієнта це спецімен. Виберіть його.");
+    const what = el("label", "", "Що це"), kinds = el("select"), whose = el("label", "", "Чий це спецімен");
+    const doubt = el("div", "doubt", "У документі не видно, якого пацієнта це спецімен. Виберіть його."), people = peopleSelect(of, index, entry, doubt);
     kinds.id = what.htmlFor = `kind-${index}-${at}`;
     kinds.append(...Object.entries(KINDS).map(([kind, [one]]) => new Option(one, kind)));
     kinds.value = entry.kind;
@@ -827,15 +947,12 @@ function entryBox(of, index, owner, at) {
       back(of);
     };
     people.id = whose.htmlFor = `whose-${index}-${at}`;
-    people.append(new Option("Не вибрано", ""), ...entriesOf(index, "patient").map(patient => new Option(patientName(index, patient), patient.key)));
-    people.value = patientOf(index, entry) ? entry.patient : "";
-    doubt.hidden = !!people.value;
-    people.onchange = () => {
-      Object.assign(entry, { patient: people.value || null, moved: true });
-      doubt.hidden = !!people.value;
-      back(of);
-    };
     set.append(what, kinds, el("span"), whose, people, el("span"), doubt);
+  }
+  if (owner === "group" && (entriesOf(index, "patient").length > 1 || !patientOf(index, entry))) {
+    const whose = el("label", "", "Чиї це дані"), doubt = el("div", "doubt", "У документі не видно, якого пацієнта це дані. Виберіть його."), people = peopleSelect(of, index, entry, doubt);
+    people.id = whose.htmlFor = `whose-group-${index}-${at}`;
+    set.append(whose, people, el("span"), doubt);
   }
   if (owner === "patient" && hasClinics(index)) {
     const name = el("label", "", "Належить до клініки"), select = el("select"), doubt = el("div", "doubt", "У документі не видно, до якої клініки належить пацієнт. Виберіть її.");
@@ -851,19 +968,9 @@ function entryBox(of, index, owner, at) {
     set.append(name, select, el("span"), doubt);
   }
   found.forEach((field, n) => {
-    const name = el("label", "", field.name), value = el("textarea"), where = el("span"), doubt = el("div", "doubt");
+    const name = el("label", "", field.name), where = el("span"), doubt = el("div", "doubt"), value = fieldInput(of, field, doubt);
     value.id = name.htmlFor = `field-${index}-${owner}-${at}-${n}`;
-    value.rows = 1;
-    value.value = field.value;
     value.placeholder = "Не знайдено в документі";
-    if (field.multiple) value.title = "Може бути кілька значень: кожне з нового рядка";
-    const check = () => { doubt.textContent = doubtOf(field); doubt.hidden = !doubt.textContent; };
-    check();
-    value.oninput = () => {
-      Object.assign(field, { value: value.value, edited: true });
-      check();
-      back(of);
-    };
     if (field.page) where.append(pageButton(field.page));
     set.append(name, value, where, doubt);
   });
@@ -1067,6 +1174,7 @@ function valuesOf(name) {
   if (name === "clinic") return { clinics: doc.fields.map(found => found.clinic) };
   if (name === "patient") return { patients: doc.fields.map(found => found.patient), fields: doc.fields.map(found => found.document) };
   if (name === "specimen") return { specimens: doc.fields.map(found => found.specimen) };
+  if (name === "group") return { groups: doc.fields.map(found => found.group) };
   return { choices: doc.choices[MATCHES[name]].map(all => all.map(one => one.choice)), ...(name === "patient_match" && doc.saved ? { replace: doc.saved.replace } : {}) };
 }
 
@@ -1162,7 +1270,7 @@ function handle(owner, event) {
     answered.start = Date.now();
   }
   if (event.type === "document") owner.finding = { index: event.index };
-  if (event.type === "finding") owner.finding = { index: owner.finding?.index || 0, owner: event.owner };
+  if (event.type === "finding") owner.finding = { index: owner.finding?.index || 0, owner: event.owner, name: event.name };
   if (event.type === "tokens") owner.tokens = event.total;
   if (event.type === "documents") owner.documents = event.documents;
   if (event.type === "split_error" && doc === owner) problem(`Не вдалося поділити файл на документи. ${event.message}`);
@@ -1305,7 +1413,7 @@ function parts() {
 const fieldsText = ({ found, index }) => Object.keys(OWNERS).flatMap(owner => found[owner].map((entry, n) => {
   const lines = entry.fields.map(f => `${f.name}: ${f.value.trim().split("\n").join("; ") || "не знайдено"}`);
   if (owner === "patient" && hasClinics(index)) lines.unshift(`Належить до клініки: ${clinicOf(index, entry) ? clinicName(index, clinicOf(index, entry)) : "не вибрано"}`);
-  if (owner === "specimen") lines.unshift(`Пацієнт: ${patientOf(index, entry) ? patientName(index, patientOf(index, entry)) : "не вибрано"}`);
+  if (owner === "specimen" || owner === "group") lines.unshift(`Пацієнт: ${patientOf(index, entry) ? patientName(index, patientOf(index, entry)) : "не вибрано"}`);
   return `[${numbered(index, owner, n)}]\n\n${lines.join("\n")}\n\n`;
 })).join("");
 const partText = part => fieldsText(part)
@@ -1328,6 +1436,13 @@ const json = () => JSON.stringify({
       const at = found.patient.findIndex(({ key }) => key === entry.patient);
       return { kind: entry.kind, patient: at < 0 ? null : at, page: entry.page, fields: plainFields(entry) };
     }),
+    groups: doc.groups.map(group => ({
+      name: group.name,
+      entries: found.group.filter(entry => entry.group === group.id).map(entry => {
+        const at = found.patient.findIndex(({ key }) => key === entry.patient);
+        return { patient: at < 0 ? null : at, page: entry.page, fields: plainFields(entry) };
+      }),
+    })),
     pages: pages.map(p => ({ page: p.n, ...(p.parts > 1 ? { part: p.part + 1 } : {}), complete: complete(p), blocks: cleaned(p.blocks) })),
   })),
 }, null, 2);

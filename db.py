@@ -57,27 +57,28 @@ def lock(db) -> None:
 
 def load_fields(db, owner: str | None = None) -> list[Field]:
     rows = db.execute(
-        "SELECT id, name, hint, owner, type, role, multiple FROM fields WHERE %s::text IS NULL OR owner = %s ORDER BY id", (owner, owner)
+        "SELECT id, name, hint, owner, type, role, multiple, group_id FROM fields WHERE %s::text IS NULL OR owner = %s ORDER BY id", (owner, owner)
     )
     return [Field(**row) for row in rows]
 
 
 def wanted() -> list[Field]:
     with connect() as db:
-        rows = db.execute("SELECT id, name, hint, owner, type, role, multiple FROM fields WHERE active ORDER BY id")
+        rows = db.execute("SELECT id, name, hint, owner, type, role, multiple, group_id FROM fields WHERE active ORDER BY id")
         return [Field(**row) for row in rows]
 
 
 def fields() -> list[dict]:
     with connect() as db:
         return db.execute(
-            "SELECT id, name, hint, owner, type, role, multiple, active, "
+            "SELECT id, name, hint, owner, type, role, multiple, active, group_id, "
             "(SELECT count(DISTINCT document_id) FROM facts WHERE field_id = fields.id) AS documents FROM fields ORDER BY id"
         ).fetchall()
 
 
-def save_field(number: int | None, **data) -> None:
-    columns = ("name", "hint", "owner", "type", "role", "multiple", "active")
+def save_field(number: int | None, group_id: int | None = None, **data) -> None:
+    data["group_id"] = group_id
+    columns = ("name", "hint", "owner", "type", "role", "multiple", "active", "group_id")
     values = [data[column] for column in columns]
     try:
         with connect() as db:
@@ -85,6 +86,9 @@ def save_field(number: int | None, **data) -> None:
             if number is None:
                 db.execute(f"INSERT INTO fields ({', '.join(columns)}) VALUES ({', '.join(['%s'] * len(columns))})", values)
                 return
+            before = next((one for one in load_fields(db) if one.id == number), None)
+            if before and before.group_id != data["group_id"] and db.execute("SELECT 1 FROM facts WHERE field_id = %s LIMIT 1", (number,)).fetchone():
+                raise Refused("У цього поля вже є збережені значення, тому перенести його не можна. Вимкніть його і створіть нове в потрібному місці.")
             changed = db.execute(f"UPDATE fields SET {', '.join(f'{column} = %s' for column in columns)} WHERE id = %s", (*values, number))
             if not changed.rowcount:
                 raise NotFound
@@ -96,6 +100,8 @@ def save_field(number: int | None, **data) -> None:
                 join_specimens(db)
     except psycopg.errors.UniqueViolation as error:
         raise Refused(f"Поле «{data['name']}» тут уже є.") from error
+    except psycopg.errors.ForeignKeyViolation as error:
+        raise Refused("Цієї групи вже немає. Оновіть сторінку.") from error
 
 
 def delete_field(number: int) -> None:
@@ -103,7 +109,38 @@ def delete_field(number: int) -> None:
         lock(db)
         if not db.execute("DELETE FROM fields WHERE id = %s", (number,)).rowcount:
             raise NotFound
+        db.execute("DELETE FROM mentions m WHERE m.owner = 'group' AND NOT EXISTS (SELECT FROM facts f WHERE f.mention_id = m.id)")
         join_specimens(db)
+
+
+def groups() -> list[dict]:
+    with connect() as db:
+        return db.execute("SELECT id, name, hint, multiple FROM field_groups ORDER BY id").fetchall()
+
+
+def wanted_groups(wanted: list[Field]) -> list[dict]:
+    used = {field.group_id for field in wanted}
+    return [group for group in groups() if group["id"] in used]
+
+
+def save_group(number: int | None, name: str, hint: str, multiple: bool) -> None:
+    try:
+        with connect() as db:
+            if number is None:
+                db.execute("INSERT INTO field_groups (name, hint, multiple) VALUES (%s, %s, %s)", (name, hint, multiple))
+            elif not db.execute("UPDATE field_groups SET name = %s, hint = %s, multiple = %s WHERE id = %s", (name, hint, multiple, number)).rowcount:
+                raise NotFound
+    except psycopg.errors.UniqueViolation as error:
+        raise Refused(f"Група «{name}» уже є.") from error
+
+
+def delete_group(number: int) -> None:
+    try:
+        with connect() as db:
+            if not db.execute("DELETE FROM field_groups WHERE id = %s", (number,)).rowcount:
+                raise NotFound
+    except psycopg.errors.ForeignKeyViolation as error:
+        raise Refused("У групі ще є поля. Спершу видаліть їх або перенесіть до іншої групи.") from error
 
 
 def values_of(db, owner: str, ids: list[int]) -> dict[int, Values]:
@@ -231,7 +268,7 @@ def saved_by_others(db, file_hash: str, upload: str | None, after: str | None = 
     ).fetchall()
 
 
-def compared(known: dict[int, Field], entries: list[tuple[str, str | None, list[Fact]]]) -> dict[tuple, dict]:
+def compared(known: dict[int, Field], entries: list[tuple[str, str | None, list[Fact]]], several: set[str]) -> dict[tuple, dict]:
     result: dict[tuple, dict] = {}
     for owner, kind, facts in entries:
         values: dict[int, list[str]] = {}
@@ -241,6 +278,9 @@ def compared(known: dict[int, Field], entries: list[tuple[str, str | None, list[
             continue
         codes = [value for number, found in values.items() if owner == "specimen" and known[number].role == "identify" for value in found]
         place = (owner, *sorted(matching.exact(known[number], value) for number, found in values.items() if known[number].role == "identify" for value in found)) if codes else (owner, kind)
+        if owner == "group" and kind in several:
+            codes = [", ".join(value for number in sorted(values) for value in values[number])]
+            place = (owner, kind, *sorted((number, *sorted(matching.exact(known[number], value) for value in found)) for number, found in values.items()))
         repeat = 0
         while (place, repeat) in result:
             repeat += 1
@@ -255,16 +295,17 @@ def replaced(file_hash: str, upload: str, entries: list[tuple[str, str | None, l
             return None
         ids = [row["id"] for row in rows]
         facts = db.execute(
-            "SELECT m.id, m.owner, m.kind, f.field_id, f.value FROM mentions m LEFT JOIN facts f ON f.mention_id = m.id WHERE m.document_id = ANY(%s) "
+            "SELECT m.id, m.owner, coalesce(m.kind, g.name) AS kind, f.field_id, f.value FROM mentions m LEFT JOIN field_groups g ON g.id = m.group_id LEFT JOIN facts f ON f.mention_id = m.id WHERE m.document_id = ANY(%s) "
             "UNION ALL SELECT 0, 'document', NULL, field_id, value FROM facts WHERE document_id = ANY(%s) AND mention_id IS NULL ORDER BY 1", (ids, ids)
         ).fetchall()
         known = {field.id: field for field in load_fields(db)}
+        several = {row["name"] for row in db.execute("SELECT name FROM field_groups WHERE multiple")}
     mentions: dict[int, tuple] = {}
     for row in facts:
         found = mentions.setdefault(row["id"], (row["owner"], row["kind"], []))[2]
         if row["field_id"]:
             found.append((row["field_id"], row["value"], None))
-    before, after = compared(known, list(mentions.values())), compared(known, entries)
+    before, after = compared(known, list(mentions.values()), several), compared(known, entries, several)
     differ = []
     for place in dict.fromkeys((*before, *after)):
         old, new = before.get(place), after.get(place)
@@ -388,9 +429,17 @@ class Specimen:
     page: int | None = None
 
 
+@dataclass
+class Grouped:
+    group: int
+    facts: list[Fact]
+    patient: int | None = None
+    page: int | None = None
+
+
 def save(
     file_hash: str, file_name: str, first: int, last: int, title: str, content: list, facts: list[Fact], clinics: list[Entry], patients: list[Entry],
-    specimens: list[Specimen] = [], upload: str | None = None, seen: str | None = None,
+    specimens: list[Specimen] = [], groups: list[Grouped] = [], upload: str | None = None, seen: str | None = None,
 ) -> list[dict]:
     with connect() as db:
         lock(db)
@@ -448,6 +497,15 @@ def save(
                 (document, None if one.patient is None else people[one.patient], one.kind, one.page),
             ).fetchone()["id"]
             add_facts(db, document, number, [fact for fact in known_facts(known, one.facts) if fact[0].owner == "specimen"])
+        for one in groups:
+            found = [fact for fact in known_facts(known, one.facts) if fact[0].group_id == one.group]
+            if not found:
+                continue
+            number = db.execute(
+                "INSERT INTO mentions (document_id, owner, group_id, parent_id, page) VALUES (%s, 'group', %s, %s, %s) RETURNING id",
+                (document, one.group, None if one.patient is None else people[one.patient], one.page),
+            ).fetchone()["id"]
+            add_facts(db, document, number, found)
         join_specimens(db, [row["patient"] for row in rows if row["patient"]])
         return [{**result(db, row["id"]), "changes": changes(row["before"], current(db, row["patient"]))} for row in rows if row["owner"] == "patient"]
 
@@ -511,7 +569,55 @@ def result(db, mention: int) -> dict:
         "facts": shown["patient"],
         "candidates": candidates,
         "specimens": specimens_of(db, mention, row["document"]),
+        "groups": groups_of(db, mention, row["document"]),
     }
+
+
+FIELDS_OF = (
+    "coalesce((SELECT json_agg(json_build_object('id', g.id, 'name', g.name, 'value', f.value, 'page', f.page) ORDER BY g.id, f.id) "
+    "FROM facts f JOIN fields g ON g.id = f.field_id WHERE f.mention_id = m.id), '[]') AS fields"
+)
+
+
+def groups_of(db, patient: int, document: int) -> list[dict]:
+    return db.execute(
+        f"SELECT m.id, o.name AS group, m.page, m.parent_id IS NULL AS loose, {FIELDS_OF} FROM mentions m JOIN field_groups o ON o.id = m.group_id "
+        "WHERE m.document_id = %s AND (m.parent_id = %s OR m.parent_id IS NULL) ORDER BY loose, o.id, m.id", (document, patient)
+    ).fetchall()
+
+
+def groups_of_patient(db, patient: int) -> list[dict]:
+    rows = db.execute(
+        f"SELECT m.group_id, o.name, m.document_id AS document, m.page, {DATE} AS date, {FIELDS_OF} "
+        "FROM mentions m JOIN field_groups o ON o.id = m.group_id JOIN mentions p ON p.id = m.parent_id JOIN documents d ON d.id = m.document_id "
+        f"WHERE p.patient_id = %s ORDER BY o.id, {NEWEST}, m.id", (patient,)
+    ).fetchall()
+    known = {field.id: field for field in load_fields(db, "group")}
+    result: dict[int, dict] = {}
+    found: dict[tuple, list[dict]] = {}
+    for row in rows:
+        if not row["fields"]:
+            continue
+        group = result.setdefault(row["group_id"], {"name": row["name"], "columns": {}, "entries": []})
+        values: dict[int, list[str]] = {}
+        for field in row["fields"]:
+            group["columns"][field["id"]] = field["name"]
+            values.setdefault(field["id"], []).append(field["value"])
+        same = found.setdefault((row["group_id"], *sorted((number, *sorted(matching.exact(known[number], one) for one in given)) for number, given in values.items())), [])
+        source = {"document": row["document"], "page": row["page"]}
+        entry = next((one for one in same if all(old["document"] != row["document"] for old in one["sources"])), None)
+        if entry:
+            entry["sources"].append(source)
+            continue
+        same.append({"values": values, "sources": [source]})
+        group["entries"].append(same[-1])
+    return [
+        {
+            "name": group["name"], "columns": [group["columns"][number] for number in sorted(group["columns"])],
+            "entries": [{"values": [", ".join(entry["values"].get(number, [])) for number in sorted(group["columns"])], "sources": entry["sources"]} for entry in group["entries"]],
+        }
+        for group in result.values()
+    ]
 
 
 def specimens_of(db, patient: int, document: int) -> list[dict]:
@@ -527,7 +633,7 @@ def specimens_of_patient(db, patient: int) -> list[dict]:
     rows = db.execute(
         "SELECT m.specimen_id AS id, m.kind, m.document_id AS document, m.page, coalesce((SELECT json_agg(json_build_object('name', g.name, 'value', f.value, 'role', g.role) "
         "ORDER BY g.id, f.id) FROM facts f JOIN fields g ON g.id = f.field_id WHERE f.mention_id = m.id), '[]') AS fields "
-        "FROM mentions m JOIN mentions p ON p.id = m.parent_id WHERE p.patient_id = %s ORDER BY m.id",
+        "FROM mentions m JOIN mentions p ON p.id = m.parent_id WHERE m.owner = 'specimen' AND p.patient_id = %s ORDER BY m.id",
         (patient,),
     )
     found: dict[int, dict] = {}
@@ -608,7 +714,7 @@ def patient(number: int) -> dict:
         if not documents:
             raise NotFound
         listed = [{k: v for k, v in result(db, row["id"]).items() if k not in ("patient", "facts", "candidates")} for row in documents]
-        return {**brief(db, number), "fields": record(db, "patient", number), "specimens": specimens_of_patient(db, number), "documents": listed}
+        return {**brief(db, number), "fields": record(db, "patient", number), "specimens": specimens_of_patient(db, number), "groups": groups_of_patient(db, number), "documents": listed}
 
 
 def content(mention: int) -> dict:

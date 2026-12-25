@@ -13,6 +13,8 @@ cloud services.
   extract.
 - **Several clinics and patients** in one document. Every patient is assigned to their clinic.
 - **Specimens.** Finds oocytes, embryos, sperm and fetuses, and assigns each one to its patient.
+- **Anything else.** An administrator describes other data, such as a cycle, lab results or medication,
+  as groups of fields, and they are extracted too.
 - **Matching** against the records already in PostgreSQL. Doubtful cases are decided by a person.
 - **Review at every step.** Everything can be corrected, and a document is stored in the database
   only after the last approval.
@@ -31,9 +33,10 @@ flowchart LR
     B --> C[2. Clinic extraction]
     C --> D[3. Patient extraction]
     D --> E[4. Specimen extraction]
-    E --> F[5. Clinic matching]
-    F --> G[6. Patient matching]
-    G --> H[(PostgreSQL)]
+    E --> F[5. Extraction of other data]
+    F --> G[6. Clinic matching]
+    G --> H[7. Patient matching]
+    H --> I[(PostgreSQL)]
 ```
 
 IR stands for intermediate representation: the full text and tables of a document.
@@ -44,8 +47,9 @@ IR stands for intermediate representation: the full text and tables of a documen
 | 2. Clinic extraction | Finds the clinic fields in the approved text | yes |
 | 3. Patient extraction | Finds the patient fields, each patient's clinic and the fields of the document itself | yes |
 | 4. Specimen extraction | Lists every oocyte, embryo, sperm sample and fetus page by page, then finds the patient and the fields of each one | yes |
-| 5. Clinic matching | Compares the clinics with the database | no |
-| 6. Patient matching | Compares the patients with the database; the document is stored after approval | no |
+| 5. Extraction of other data | Finds the groups of fields created by the administrator, one group at a time; passes by itself if there are none | yes |
+| 6. Clinic matching | Compares the clinics with the database | no |
+| 7. Patient matching | Compares the patients with the database; the document is stored after approval | no |
 
 Every step has a status:
 
@@ -60,7 +64,7 @@ Every step has a status:
 **Approve** starts the next step. If you correct a step that was already approved, it waits for
 Approve again and the following steps go back to Pending.
 
-All six steps are one LangGraph graph. It stops at every review with `interrupt()` and continues
+All seven steps are one LangGraph graph. It stops at every review with `interrupt()` and continues
 from the same place after Approve. Its state is kept in PostgreSQL, one thread per document.
 
 ### Background processing
@@ -203,7 +207,7 @@ On http://localhost:8765/admin the administrator describes what to look for in d
 |---|---|
 | Name | What the field is called in the system |
 | Hint | What documents call it. The model sees this text |
-| Owner | The document, the clinic, the patient or the specimen |
+| Owner | The document, the clinic, the patient, the specimen or a group |
 | Type | `varchar`, `integer`, `decimal`, `date`, `phone` or `email` |
 | Recognize by this field | Whether the field is used for matching |
 | Several values | A new value is added to the earlier ones instead of replacing them |
@@ -220,7 +224,24 @@ These fields are enough to start:
 The kind of a specimen, its patient and its page are found without any fields. Add fields such as a
 number, a grade or a day of development with the owner *specimen* to extract more.
 
-Without clinic fields, steps 2 and 5 pass by themselves and patients cannot be assigned to a clinic.
+Without clinic fields, steps 2 and 6 pass by themselves and patients cannot be assigned to a clinic.
+
+#### Groups for all other data
+
+Data that belong to neither the clinic, the patient nor a specimen go into groups. Create a group on the
+same page, then add fields to it:
+
+| Setting | Description |
+|---|---|
+| Name | What the group is called in the system |
+| Hint | What kind of data it is and what documents call it. The model sees this text |
+| Many records | Off: one record per patient, such as a cycle. On: every row of a table or list is a record, such as lab results |
+
+The model looks for each group separately, so every group adds at least one request per document. If a table
+is too long for one answer, the document is divided and the parts are joined. Data that no field describes
+are not extracted; they stay only in the text of the document.
+
+A field that already has stored values cannot be moved to another group: disable it and create a new one.
 
 ### 2. Upload a document
 
@@ -277,6 +298,11 @@ Specimens of one patient are one record in `specimens` when their kind and all t
 If any value differs, or is missing in one of the documents, they stay separate. The patient page lists
 them next to each other with their documents. A specimen without any data is never joined.
 
+### The same record of a group in several documents
+
+The patient page shows equal records of a group once, with all their documents. Records that differ in any
+value are separate rows; nothing is overwritten.
+
 ## Project structure
 
 | File | Purpose |
@@ -284,7 +310,7 @@ them next to each other with their documents. A specimen without any data is nev
 | `app.py` | Web server and API |
 | `pipeline.py` | Reading and extraction graphs, prompts and validation of the model's answers |
 | `core/` | Reusable building blocks that know nothing about documents, see below |
-| `steps.py` | The six steps: what each one does, accepts and checks |
+| `steps.py` | The seven steps: what each one does, accepts and checks |
 | `workflow.py` | The steps joined into one flow, and its state for the page |
 | `tasks.py` | Celery application: tasks and schedule |
 | `jobs.py` | Running a document: queue state, progress events, stop and recovery |
@@ -300,7 +326,7 @@ them next to each other with their documents. A specimen without any data is nev
 
 The database has no columns for particular fields. Every value is a row in `facts`, together with
 its field and the document it came from. The state of the graph is kept in a separate schema, `workflow`. The `mentions` table links a document to its clinics,
-patients and specimens, a patient to a clinic, and a specimen to a patient. Rows of `mentions` that mean
+patients and specimens, a patient to a clinic, and a specimen or a record of a group to a patient. Groups are rows of `field_groups`. Rows of `mentions` that mean
 the same specimen share one `specimen_id`.
 
 ### Steps with a review
@@ -344,6 +370,7 @@ documents are in progress: the stored state refers to them.
       "clinics": [{ "fields": [] }],
       "patients": [{ "clinic": 0, "fields": [] }],
       "specimens": [{ "kind": "embryo", "patient": 0, "page": 1, "fields": [] }],
+      "groups": [{ "name": "...", "entries": [{ "patient": 0, "page": 1, "fields": [] }] }],
       "pages": [{ "page": 1, "complete": true, "blocks": [] }]
     }
   ]

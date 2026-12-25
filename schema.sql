@@ -45,7 +45,6 @@ CREATE TABLE IF NOT EXISTS fields (
     active      boolean NOT NULL DEFAULT true,
     created_at  timestamptz NOT NULL DEFAULT now()
 );
-CREATE UNIQUE INDEX IF NOT EXISTS fields_name ON fields (owner, lower(name));
 
 CREATE TABLE IF NOT EXISTS patients (
     id          integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -104,6 +103,34 @@ BEGIN
         ALTER TABLE mentions ADD CONSTRAINT mentions_kind_check CHECK (
             (owner = 'specimen') = (kind IS NOT NULL) AND (kind IS NULL OR kind IN ('oocyte', 'embryo', 'sperm', 'fetus')) AND (owner = 'specimen' OR parent_id IS NULL)
         );
+    END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS field_groups (
+    id          integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name        text NOT NULL,
+    hint        text NOT NULL DEFAULT '',
+    multiple    boolean NOT NULL DEFAULT false,
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS field_groups_name ON field_groups (lower(name));
+ALTER TABLE fields ADD COLUMN IF NOT EXISTS group_id integer REFERENCES field_groups;
+ALTER TABLE mentions ADD COLUMN IF NOT EXISTS group_id integer REFERENCES field_groups ON DELETE CASCADE;
+DROP INDEX IF EXISTS fields_name;
+CREATE UNIQUE INDEX IF NOT EXISTS fields_name_in_group ON fields (owner, coalesce(group_id, 0), lower(name));
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_constraint WHERE conname = 'mentions_group_check' AND conrelid = 'mentions'::regclass) THEN
+        ALTER TABLE fields DROP CONSTRAINT fields_owner_check;
+        ALTER TABLE fields ADD CONSTRAINT fields_owner_check CHECK (owner IN ('document', 'clinic', 'patient', 'specimen', 'group'));
+        ALTER TABLE fields ADD CONSTRAINT fields_group_check CHECK ((owner = 'group') = (group_id IS NOT NULL));
+        ALTER TABLE mentions DROP CONSTRAINT mentions_owner_check, DROP CONSTRAINT mentions_kind_check;
+        ALTER TABLE mentions ADD CONSTRAINT mentions_owner_check CHECK (owner IN ('clinic', 'patient', 'specimen', 'group'));
+        ALTER TABLE mentions ADD CONSTRAINT mentions_kind_check CHECK (
+            (owner = 'specimen') = (kind IS NOT NULL) AND (kind IS NULL OR kind IN ('oocyte', 'embryo', 'sperm', 'fetus')) AND (owner IN ('specimen', 'group') OR parent_id IS NULL)
+        );
+        ALTER TABLE mentions ADD CONSTRAINT mentions_group_check CHECK ((owner = 'group') = (group_id IS NOT NULL));
     END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS mentions_document ON mentions (document_id);

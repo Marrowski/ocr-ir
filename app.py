@@ -43,6 +43,7 @@ MAX_UPLOAD = 100 * 1024 * 1024
 async def lifespan(_):
     try:
         engine.flow()
+        jobs.adapt()
     except (psycopg.Error, workflow.Refused) as error:
         print(f"База даних недоступна: {error}")
     yield
@@ -324,7 +325,8 @@ def administrator(given: Annotated[HTTPBasicCredentials | None, Depends(HTTPBasi
 class FieldData(BaseModel):
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
     hint: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""
-    owner: Literal["document", "clinic", "patient", "specimen"]
+    owner: Literal["document", "clinic", "patient", "specimen", "group"]
+    group_id: int | None = None
     type: Literal["varchar", "integer", "decimal", "date", "phone", "email"] = "varchar"
     role: Literal["", "identify", "newest"] = ""
     multiple: bool = False
@@ -332,7 +334,9 @@ class FieldData(BaseModel):
 
     @model_validator(mode="after")
     def drop_what_does_not_apply(self):
-        fits = ("newest" if self.type == "date" else "") if self.owner == "document" else "identify"
+        if (self.owner == "group") != (self.group_id is not None):
+            raise ValueError("a field of a group needs the number of the group")
+        fits = ("newest" if self.type == "date" else "") if self.owner == "document" else "" if self.owner == "group" else "identify"
         self.role = self.role if self.role == fits else ""
         self.multiple = self.multiple and self.owner != "document" and self.type != "date"
         return self
@@ -364,6 +368,35 @@ def change_field(number: int, body: FieldData):
 def delete_field(number: int, _: dict):
     ask_database(db.delete_field, number)
     return ask_database(db.fields)
+
+
+class GroupData(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    hint: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""
+    multiple: bool = False
+
+
+@app.get("/api/groups")
+def list_groups():
+    return ask_database(db.groups)
+
+
+@app.post("/api/groups", dependencies=[Depends(administrator)])
+def create_group(body: GroupData):
+    ask_database(lambda: db.save_group(None, **body.model_dump()))
+    return ask_database(db.groups)
+
+
+@app.post("/api/groups/{number}", dependencies=[Depends(administrator)])
+def change_group(number: int, body: GroupData):
+    ask_database(lambda: db.save_group(number, **body.model_dump()))
+    return ask_database(db.groups)
+
+
+@app.post("/api/groups/{number}/delete", dependencies=[Depends(administrator)])
+def delete_group(number: int, _: dict):
+    ask_database(db.delete_group, number)
+    return ask_database(db.groups)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ class Field:
     type: str = "varchar"
     role: str = ""
     multiple: bool = False
+    group_id: int | None = None
 
     @property
     def lasting(self) -> bool:

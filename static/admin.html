@@ -32,6 +32,8 @@ h2 { margin: 28px 0 4px; font-size: 16px; }
 main { max-width: 1100px; margin: 0 auto; padding: 8px 20px 40px; }
 p { margin: 0 0 10px; color: var(--muted); max-width: 75ch; }
 #problem { color: var(--bad); }
+form + h2 { margin-top: 32px; }
+h2 button { margin-left: 6px; padding: 3px 10px; font-size: 13px; font-weight: 400; }
 form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 20px; padding: 16px; background: var(--sheet); border: 1px solid var(--line); border-radius: 6px; }
 form label { display: grid; gap: 4px; align-content: start; font-weight: 600; font-size: 14px; }
 form label.check { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 8px; font-weight: 400; }
@@ -63,6 +65,14 @@ small { display: block; color: var(--muted); font-weight: 400; }
     <div class="buttons"><button class="primary" id="save"></button><button type="button" id="cancel">Скасувати</button></div>
   </form>
   <p id="problem" role="alert" hidden style="margin-top: 10px"></p>
+  <h2 id="group-title">Нова група</h2>
+  <p>Група збирає дані, яких немає серед клініки, пацієнта й спеціменів: наприклад «Цикл», «Аналізи», «Ліки». Спершу створіть групу, потім додайте до неї поля.</p>
+  <form id="group-form">
+    <label>Назва групи<input id="group-name" required maxlength="200" autocomplete="off"></label>
+    <label>Підказка моделі (не обов'язково)<input id="group-hint" maxlength="500" autocomplete="off" placeholder="Що це за дані і як вони названі в документах"></label>
+    <label class="check"><input type="checkbox" id="group-multiple"><span>Таких записів у документі може бути багато: кожен рядок таблиці або списку буде окремим записом</span></label>
+    <div class="buttons"><button class="primary" id="group-save"></button><button type="button" id="group-cancel">Скасувати</button></div>
+  </form>
   <div id="list"></div>
 </main>
 <script src="/static/patients.js"></script>
@@ -81,8 +91,10 @@ const TYPES = {
 };
 const markOf = (owner, type) => owner === "clinic" ? "Впізнавати клініку за цим полем" : owner === "patient" ? "Впізнавати пацієнта за цим полем"
   : owner === "specimen" ? "За цим полем відрізняти спецімени (номер, код)"
-  : type === "date" ? "За цією датою видно, який документ новіший" : "";
-let editing = null;
+  : owner === "document" && type === "date" ? "За цією датою видно, який документ новіший" : "";
+let editing = null, editingGroup = null, groups = [];
+const groupOf = value => value.startsWith("group:") ? Number(value.slice(6)) : null;
+const placeOf = field => field.owner === "group" ? `group:${field.group_id}` : field.owner;
 
 function fill(select, options, value) {
   select.replaceChildren(...Object.entries(options).map(([key, text]) => new Option(text, key)));
@@ -105,7 +117,7 @@ function edit(field) {
   $("name").value = field?.name || "";
   $("hint").value = field?.hint || "";
   $("type").value = field?.type || "varchar";
-  if (field) $("owner").value = field.owner;
+  if (field) $("owner").value = placeOf(field);
   $("multiple").checked = !!field?.multiple;
   $("role").checked = !!field?.role;
   adapt();
@@ -116,13 +128,48 @@ function edit(field) {
 const problem = text => { $("problem").textContent = text || ""; $("problem").hidden = !text; };
 async function attempt(work) {
   problem();
-  try { show(await work()); return true; } catch (error) { problem(error.message); return false; }
+  try { await work(); await load(); return true; } catch (error) { problem(error.message); return false; }
 }
-const data = ({ name, hint, owner, type, role, multiple, active }) => ({ name, hint, owner, type, role, multiple, active });
+const data = ({ name, hint, owner, group_id, type, role, multiple, active }) => ({ name, hint, owner, group_id, type, role, multiple, active });
+
+async function load() {
+  const [fields, given] = await Promise.all([api("/api/fields"), api("/api/groups")]);
+  groups = given;
+  const chosen = $("owner").value || "patient", all = { ...OWNERS, ...Object.fromEntries(groups.map(group => [`group:${group.id}`, `Група «${group.name}»`])) };
+  fill($("owner"), all, chosen in all ? chosen : "patient");
+  adapt();
+  show(fields);
+}
+
+function editGroup(group) {
+  editingGroup = group;
+  $("group-title").textContent = group ? `Змінити групу «${group.name}»` : "Нова група";
+  $("group-save").textContent = group ? "Зберегти" : "Створити групу";
+  $("group-cancel").hidden = !group;
+  $("group-name").value = group?.name || "";
+  $("group-hint").value = group?.hint || "";
+  $("group-multiple").checked = !!group?.multiple;
+  problem();
+}
+
+function groupHeading(group) {
+  const add = make("button", "", "Додати поле"), change = make("button", "", "Змінити"), remove = make("button", "", "Видалити");
+  add.onclick = () => { $("owner").value = `group:${group.id}`; edit(null); scrollTo(0, 0); };
+  change.onclick = () => { editGroup(group); $("group-title").scrollIntoView(); $("group-name").focus(); };
+  remove.onclick = async () => {
+    if (!confirm(`Видалити групу «${group.name}»?`)) return;
+    if (await attempt(() => api(`/api/groups/${group.id}/delete`, {})) && editingGroup?.id === group.id) editGroup(null);
+  };
+  return make("h2", "", `Група «${group.name}»`, " ", add, change, remove);
+}
 
 function show(fields) {
-  $("list").replaceChildren(...Object.entries(OWNERS).flatMap(([owner, title]) => {
-    const rows = fields.filter(field => field.owner === owner).map(field => {
+  const places = [
+    ...Object.entries(OWNERS).map(([owner, title]) => [owner, make("h2", "", title), WHEN[owner]]),
+    ...groups.map(group => [`group:${group.id}`, groupHeading(group), `${group.hint ? `${group.hint}. ` : ""}${group.multiple ? "Багато записів у документі. " : "Один запис на пацієнта. "}Шукаються після спеціменів.`]),
+  ];
+  $("list").replaceChildren(...places.flatMap(([owner, heading, when]) => {
+    const rows = fields.filter(field => placeOf(field) === owner).map(field => {
       const change = make("button", "", "Змінити"), toggle = make("button", "", field.active ? "Вимкнути" : "Увімкнути"), remove = make("button", "", "Видалити");
       change.onclick = () => { edit(field); scrollTo(0, 0); };
       toggle.title = field.active ? "Більше не шукати в нових документах. Збережені значення залишаться." : "";
@@ -140,7 +187,7 @@ function show(fields) {
         make("td", "actions", change, toggle, remove));
     });
     return [
-      make("h2", "", title), make("p", "", WHEN[owner]),
+      heading, make("p", "", when),
       rows.length ? make("div", "wide", make("table", "",
         make("thead", "", make("tr", "", ...["Поле", "Тип", "Властивості", "Документів", ""].map(text => make("th", "", text)))),
         make("tbody", "", ...rows))) : make("p", "", "Полів ще немає."),
@@ -153,7 +200,7 @@ $("cancel").onclick = () => edit(null);
 $("form").onsubmit = async event => {
   event.preventDefault();
   const field = {
-    name: $("name").value, hint: $("hint").value, owner: $("owner").value, type: $("type").value,
+    name: $("name").value, hint: $("hint").value, owner: groupOf($("owner").value) ? "group" : $("owner").value, group_id: groupOf($("owner").value), type: $("type").value,
     role: $("marked").hidden || !$("role").checked ? "" : $("owner").value === "document" ? "newest" : "identify",
     multiple: !$("several").hidden && $("multiple").checked, active: editing ? editing.active : true,
   };
@@ -164,7 +211,16 @@ $("form").onsubmit = async event => {
 fill($("owner"), OWNERS, "patient");
 fill($("type"), Object.fromEntries(Object.keys(TYPES).map(name => [name, name])), "varchar");
 edit(null);
-attempt(() => api("/api/fields"));
+$("group-cancel").onclick = () => editGroup(null);
+$("group-form").onsubmit = async event => {
+  event.preventDefault();
+  const group = { name: $("group-name").value, hint: $("group-hint").value, multiple: $("group-multiple").checked };
+  $("group-save").disabled = true;
+  if (await attempt(() => api("/api/groups" + (editingGroup ? `/${editingGroup.id}` : ""), group))) editGroup(null);
+  $("group-save").disabled = false;
+};
+editGroup(null);
+attempt(() => {});
 </script>
 </body>
 </html>

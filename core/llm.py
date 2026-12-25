@@ -16,6 +16,7 @@ from core.state import add_tokens
 ROOT = Path(__file__).parent.parent
 MAX_TOKENS = 8_000
 MAX_ATTEMPTS = 3
+CUT_OFF = "the answer was cut off before its end"
 WHOLE_ANSWER = "with the complete corrected JSON object only"
 
 
@@ -56,7 +57,7 @@ def generate(state: Question) -> Question:
     return {
         "messages": [*state["messages"], {"role": "assistant", "content": text}],
         "attempts": state.get("attempts", 0) + 1,
-        "error": "" if finish == "stop" else "the answer was cut off before its end",
+        "error": "" if finish == "stop" else CUT_OFF,
         "tokens": [usage.prompt_tokens, usage.completion_tokens] if usage else [0, 0],
     }
 
@@ -81,7 +82,8 @@ def check(state: Question) -> Question:
 
 
 def after_check(state: Question) -> str:
-    return END if state["answer"] is not None or state["attempts"] >= MAX_ATTEMPTS else "generate"
+    too_long = state["error"] == CUT_OFF and state["context"].get("divisible")
+    return END if state["answer"] is not None or too_long or state["attempts"] >= MAX_ATTEMPTS else "generate"
 
 
 _ask = StateGraph(Question)
@@ -94,6 +96,10 @@ ask_graph = _ask.compile(checkpointer=False)
 
 
 class ModelError(Exception):
+    pass
+
+
+class TooLong(ModelError):
     pass
 
 
@@ -116,6 +122,8 @@ def ask(schema: type[BaseModel], prompt: str, *images: np.ndarray, **context):
         raise ModelError(f"Немає з'єднання із сервером LLM: {base_url()}") from error
     except openai.APIError as error:
         raise ModelError(f"Помилка сервера LLM: {error.message}") from error
+    if result["answer"] is None and result["error"] == CUT_OFF:
+        raise TooLong("Відповідь моделі задовга і обірвалася.")
     if result["answer"] is None:
         raise ModelError(f"Модель {MAX_ATTEMPTS} рази дала некоректну відповідь ({result['error']}).")
     return result["answer"], result["tokens"]

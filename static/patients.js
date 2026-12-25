@@ -49,6 +49,11 @@ function patientCard(record, changed) {
       make("b", "", KINDS[one.kind][0]), one.fields.length ? `: ${one.fields.map(field => `${field.name}: ${field.value}`).join("; ")}` : "",
       make("span", "muted", `${one.page ? `, стор. ${one.page}` : ""}${one.loose ? ", пацієнта не вибрано" : ""}`)))));
   }
+  for (const name of new Set((record.groups || []).map(one => one.group))) {
+    card.append(make("div", "muted", `${name}:`), make("ul", "", ...record.groups.filter(one => one.group === name).map(one => make("li", "",
+      one.fields.map(field => `${field.name}: ${field.value}`).join("; "),
+      make("span", "muted", `${one.page ? `, стор. ${one.page}` : ""}${one.loose ? ", пацієнта не вибрано" : ""}`)))));
+  }
   if (!record.patient && record.facts.length) {
     card.append(make("div", "muted", "У документі: " + record.facts.map(fact => `${fact.name}: ${fact.value}`).join("; ")));
   }

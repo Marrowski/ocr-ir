@@ -137,6 +137,7 @@ def work(upload: str, run: str, attempt: int) -> str | None:
         found = Upload(upload)
         job, flow = current(upload), engine.flow()
         body = job["body"]
+        flow.adapt(upload)
         layouts, tables = flow.gathered(upload)
         progress = Progress(job, layouts, tables, set(body["redo"]) if body["action"] == "again" else set())
         for event in events_of(flow, found, body, attempt > 1 and job["moved"]):
@@ -246,6 +247,12 @@ def clean() -> None:
     for upload in turns.ahead():
         if upload not in known:
             turns.leave(upload)
+
+
+def adapt() -> None:
+    for upload in storage.everything():
+        if not current(upload.id):
+            engine.flow().adapt(upload.id)
 
 
 def forget(upload: Upload) -> None:
